@@ -1,7 +1,8 @@
 import { z } from 'zod';
+import { brainSchema, modelNameSchema, teamSchema, type Team } from './team';
 
 // ---------------------------------------------------------------------------
-// Primitives (Tawny parity)
+// Primitives
 // ---------------------------------------------------------------------------
 
 export const logLevelSchema = z.enum(['debug', 'info', 'warn', 'error']);
@@ -10,7 +11,7 @@ export type LogLevel = z.infer<typeof logLevelSchema>;
 export const errorClassSchema = z.enum(['transient', 'permanent', 'input', 'environment', 'cancelled']);
 export type ErrorClass = z.infer<typeof errorClassSchema>;
 
-export const stageSchema = z.enum(['capture', 'stt', 'gate', 'decide', 'dispatch', 'orchestrate']);
+export const stageSchema = z.enum(['dispatch', 'orchestrate']);
 export type Stage = z.infer<typeof stageSchema>;
 
 export class PipelineError extends Error {
@@ -61,17 +62,17 @@ export const stageSpecSchema = z.object({
   acceptanceCommands: z.array(z.string()).default([]),
   allowedFiles: z.array(z.string()).default([]),
   forbiddenFiles: z.array(z.string()).default([]),
-  retries: z.number().int().min(0).max(5).default(2)
+  retries: z.number().int().min(0).max(5).default(2),
+  // Office runs: which team member owns the stage and what the CEO told them.
+  assigneeId: z.string().max(32).optional(),
+  brief: z.string().max(6000).optional(),
+  dependsOn: z.array(z.string()).optional(),
+  brain: brainSchema.optional(),
+  model: modelNameSchema.optional(),
+  // A flexible stage prefers its agent but may be covered by another one.
+  flexible: z.boolean().optional()
 });
 export type StageSpec = z.infer<typeof stageSpecSchema>;
-
-export const pipelineTemplateSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  description: z.string().default(''),
-  stages: z.array(stageSpecSchema).min(1)
-});
-export type PipelineTemplate = z.infer<typeof pipelineTemplateSchema>;
 
 // ---------------------------------------------------------------------------
 // Agents
@@ -103,7 +104,9 @@ export const agentResultsSchema = z.object({
   filesChanged: z.array(z.string()).default([]),
   assumptions: z.array(z.string()).default([]),
   unresolved: z.array(z.string()).default([]),
-  confidence: z.enum(['low', 'medium', 'high']).default('medium')
+  confidence: z.enum(['low', 'medium', 'high']).default('medium'),
+  // Only the CEO's plan carries assignments; the engine validates each entry.
+  assignments: z.array(z.unknown()).optional()
 });
 export type AgentResult = z.infer<typeof agentResultsSchema>;
 
@@ -144,6 +147,12 @@ export const artifactRefSchema = z.object({
 });
 export type ArtifactRef = z.infer<typeof artifactRefSchema>;
 
+export const tokenUsageSchema = z.object({
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative()
+});
+export type TokenUsage = z.infer<typeof tokenUsageSchema>;
+
 export const stageRuntimeSchema = z.object({
   spec: stageSpecSchema,
   status: stageStatusSchema.default('queued'),
@@ -154,7 +163,9 @@ export const stageRuntimeSchema = z.object({
   summary: z.string().default(''),
   failureReason: z.string().default(''),
   gates: z.array(gateResultSchema).default([]),
-  artifacts: z.array(artifactRefSchema).default([])
+  artifacts: z.array(artifactRefSchema).default([]),
+  filesChanged: z.array(z.string()).optional(),
+  tokens: tokenUsageSchema.optional()
 });
 export type StageRuntime = z.infer<typeof stageRuntimeSchema>;
 
@@ -171,6 +182,7 @@ export const runSnapshotSchema = z.object({
   status: runStatusSchema.default('pending'),
   createdAt: z.string(),
   updatedAt: z.string().optional(),
+  team: teamSchema.optional(),
   stages: z.array(stageRuntimeSchema)
 });
 export type RunSnapshot = z.infer<typeof runSnapshotSchema>;
@@ -234,6 +246,15 @@ export const taskContractSchema = z.object({
     attempt: z.number().int().min(1),
     maxAttempts: z.number().int().min(1)
   }).default({ attempt: 1, maxAttempts: 3 }),
+  brain: brainSchema.optional(),
+  model: modelNameSchema.optional(),
+  // Present on office runs. The CEO sees the roster; a worker sees its brief.
+  office: z.object({
+    you: z.string(),
+    title: z.string(),
+    brief: z.string().default(''),
+    roster: z.array(z.object({ id: z.string(), name: z.string(), title: z.string(), skills: z.string() })).default([])
+  }).optional(),
   strictOutput: z.object({
     path: z.string(),
     hint: z.string()
@@ -247,37 +268,14 @@ export const artifactBundleSchema = z.object({
   stderrTail: z.array(z.string()).default([]),
   exitCode: z.number().int().nullable().default(null),
   timedOut: z.boolean().default(false),
-  sessionId: z.string().optional()
+  sessionId: z.string().optional(),
+  tokens: tokenUsageSchema.optional()
 });
 export type ArtifactBundle = z.infer<typeof artifactBundleSchema>;
 
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
-
-export const budgetPolicySchema = z.enum(['free-only', 'free-first', 'quality-first']);
-export type BudgetPolicy = z.infer<typeof budgetPolicySchema>;
-
-// User-confirmed access to the configured agent/model, never a vendor promotion.
-export const agentEntitlementSchema = z.object({
-  kind: z.enum(['local', 'free', 'paid', 'unknown']).default('unknown'),
-  userConfirmed: z.boolean().default(false),
-  authenticated: z.boolean().optional(),
-  remainingRequests: z.number().nonnegative().optional(),
-  expiresAt: z.iso.datetime({ offset: true }).optional(),
-  // Upper bound for this dispatch, not a costClass score or average estimate.
-  maxCostUsd: z.number().nonnegative().optional()
-});
-export type AgentEntitlement = z.infer<typeof agentEntitlementSchema>;
-
-export const budgetConfigSchema = z.object({
-  policy: budgetPolicySchema.default('free-only'),
-  maxUsd: z.number().nonnegative().default(0),
-  spentUsd: z.number().nonnegative().default(0),
-  entitlements: z.record(z.string(), agentEntitlementSchema).default({})
-});
-export type BudgetConfig = z.infer<typeof budgetConfigSchema>;
-export type BudgetConfigInput = z.input<typeof budgetConfigSchema>;
 
 export const agentScoreRowSchema = z.object({
   agent: z.string(),
@@ -289,72 +287,14 @@ export const agentScoreRowSchema = z.object({
 export type AgentScoreRow = z.infer<typeof agentScoreRowSchema>;
 
 // ---------------------------------------------------------------------------
-// Voice overlay (Tawny parity)
+// App preferences and updates
 // ---------------------------------------------------------------------------
 
-export const overlayStateSchema = z.enum([
-  'idle', 'arming', 'recording', 'finalizing', 'transcribing', 'gating',
-  'deciding', 'confirming', 'handling', 'dispatching', 'done', 'failed', 'cancelled'
-]);
-export type OverlayState = z.infer<typeof overlayStateSchema>;
-
-export const voiceIntentSchema = z.enum([
-  'build_in_project', 'new_project', 'attach_folder', 'status',
-  'stop_run', 'pause_run', 'resume_run', 'assign_role', 'dictation_goal'
-]);
-export type VoiceIntent = z.infer<typeof voiceIntentSchema>;
-
-export const voiceDecisionSchema = z.object({
-  intent: voiceIntentSchema,
-  goal: z.string().default(''),
-  projectPath: z.string().default(''),
-  projectName: z.string().default(''),
-  role: roleKindSchema.optional(),
-  agentId: z.string().optional(),
-  decidedBy: z.string().default('local'),
-  confidence: z.number().min(0).max(1).default(1),
-  message: z.string().optional()
+export const preferencesSchema = z.object({
+  fullscreen: z.boolean().default(true),
+  sound: z.boolean().default(true)
 });
-export type VoiceDecision = z.infer<typeof voiceDecisionSchema>;
-
-export const overlaySnapshotSchema = z.object({
-  state: overlayStateSchema,
-  stage: stageSchema.optional(),
-  elapsedMs: z.number().nonnegative().default(0),
-  rms: z.number().min(0).max(1).default(0),
-  message: z.string().optional(),
-  transcript: z.string().optional(),
-  decision: voiceDecisionSchema.optional(),
-  runId: z.string().optional(),
-  runStageIndex: z.number().int().optional(),
-  runStageTotal: z.number().int().optional(),
-  runStageTitle: z.string().optional()
-});
-export type OverlaySnapshot = z.infer<typeof overlaySnapshotSchema>;
-
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
-
-export const appPreferencesSchema = z.object({
-  hotkey: z.string().default('Control+Alt+Space'),
-  alwaysRoute: z.boolean().default(false),
-  wakePhrases: z.array(z.string()).default(['hey tawny', 'hey buddy'])
-});
-export type AppPreferences = z.infer<typeof appPreferencesSchema>;
-
-export const appSettingsSchema = z.object({
-  groqApiKey: z.string().default(''),
-  cloudflareAccountId: z.string().default(''),
-  cloudflareApiToken: z.string().default(''),
-  budget: budgetConfigSchema.optional(),
-  prefs: appPreferencesSchema.default({
-    hotkey: 'Control+Alt+Space',
-    alwaysRoute: false,
-    wakePhrases: ['hey tawny', 'hey buddy']
-  })
-});
-export type AppSettings = z.infer<typeof appSettingsSchema>;
+export type Preferences = z.infer<typeof preferencesSchema>;
 
 export const appUpdateStateSchema = z.object({
   status: z.enum(['idle', 'checking', 'current', 'available', 'downloading', 'downloaded', 'installing', 'error']).default('idle'),
@@ -370,28 +310,9 @@ export const appUpdateStateSchema = z.object({
 });
 export type AppUpdateState = z.infer<typeof appUpdateStateSchema>;
 
-export const authUserSchema = z.object({
-  uid: z.string().min(1),
-  email: z.string().email(),
-  displayName: z.string().default('Google user'),
-  photoUrl: z.string().url().optional()
-});
-export type AuthUser = z.infer<typeof authUserSchema>;
-
-export const authStateSchema = z.object({
-  status: z.enum(['checking', 'unconfigured', 'signed_out', 'signing_in', 'authenticated', 'offline', 'error']),
-  user: authUserSchema.optional(),
-  persistentSession: z.boolean().default(false),
-  message: z.string().optional()
-});
-export type AuthState = z.infer<typeof authStateSchema>;
-
-export const providerSettingsSchema = appSettingsSchema;
-
-export const settingsUpdateSchema = z.object({
-  settings: appSettingsSchema.partial(),
-  prefs: appPreferencesSchema.partial().optional()
-});
+// ---------------------------------------------------------------------------
+// Projects and offices
+// ---------------------------------------------------------------------------
 
 export const projectAttachmentSchema = z.object({
   path: z.string(),
@@ -400,14 +321,70 @@ export const projectAttachmentSchema = z.object({
 });
 export type ProjectAttachment = z.infer<typeof projectAttachmentSchema>;
 
-// ---------------------------------------------------------------------------
-// Project config (.tawny-orch/config.json) — pipeline persistence per project
-// ---------------------------------------------------------------------------
+/** A project folder plus the team that works there, as shown on the title screen. */
+export const officeSchema = projectAttachmentSchema.extend({
+  available: z.boolean(),
+  team: teamSchema.nullable(),
+  openedAt: z.string().default('')
+});
+export type Office = z.infer<typeof officeSchema>;
 
 export const projectConfigSchema = z.object({
   version: z.literal(1).default(1),
-  templateId: z.string().default('solo'),
-  stages: z.array(stageSpecSchema).default([]),
+  team: teamSchema.optional(),
+  openedAt: z.string().optional(),
   updatedAt: z.string().optional()
 });
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
+
+/** A worker's current action, reduced from CLI output for the speech bubble. */
+export interface Activity {
+  runId: string;
+  stageId: string;
+  kind: 'thinking' | 'reading' | 'searching' | 'writing' | 'running';
+  detail: string;
+}
+
+/** Files the renderer may ask the shell to open. Main maps each one to a checked path. */
+export const openTargetSchema = z.enum(['folder', 'report', 'contract', 'session']);
+export type OpenTarget = z.infer<typeof openTargetSchema>;
+
+export interface AppInfo {
+  version: string;
+  fullscreen: boolean;
+}
+
+export interface TawnyBridge {
+  getInfo(): Promise<AppInfo>;
+  listOffices(): Promise<Office[]>;
+  pickOffice(): Promise<Office | null>;
+  openOffice(path: string): Promise<Office>;
+  prepareGit(path: string): Promise<void>;
+  saveTeam(path: string, team: Team): Promise<void>;
+  forgetOffice(path: string): Promise<void>;
+  getAgents(force?: boolean): Promise<AgentStatus[]>;
+  startTask(path: string, goal: string): Promise<RunSnapshot>;
+  listTasks(path: string): Promise<RunSnapshot[]>;
+  cancelTask(runId: string): Promise<void>;
+  decide(input: { runId: string; stageId: string; action: 'retry' | 'skip'; agentId?: string }): Promise<void>;
+  open(input: { runId: string; stageId?: string; target: OpenTarget }): Promise<void>;
+  openSession(input: { runId: string; stageId: string }): Promise<void>;
+  getPreferences(): Promise<Preferences>;
+  savePreferences(next: Preferences): Promise<Preferences>;
+  getUpdateState(): Promise<AppUpdateState>;
+  checkForUpdates(): Promise<AppUpdateState>;
+  downloadUpdate(): Promise<void>;
+  installUpdate(): Promise<void>;
+  openReleases(): Promise<void>;
+  exportDiagnostics(): Promise<boolean>;
+  minimize(): void;
+  toggleFullscreen(): void;
+  quit(): void;
+  onRun(listener: (run: RunSnapshot) => void): () => void;
+  onEvent(listener: (event: OrchEvent) => void): () => void;
+  onActivity(listener: (activity: Activity) => void): () => void;
+  onUpdateState(listener: (state: AppUpdateState) => void): () => void;
+  onFullscreen(listener: (fullscreen: boolean) => void): () => void;
+  /** The engine process stopped or came back. */
+  onEngine(listener: (state: { ready: boolean; message: string }) => void): () => void;
+}

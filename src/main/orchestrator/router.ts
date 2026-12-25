@@ -1,12 +1,7 @@
-import {
-  budgetConfigSchema, type AgentScoreRow, type AgentStatus, type BudgetConfigInput,
-  type RoleKind, type StageSpec
-} from '../../shared/contracts';
-import { budgetEligibility } from './budget';
+import type { AgentScoreRow, AgentStatus, RoleKind, StageSpec } from '../../shared/contracts';
+import { eligibility } from './eligibility';
 
-// Capability + score routing (architecture doc §6.2 simplified for local use).
-// Pins override ranking, never hard eligibility checks. Omitting the budget
-// preserves legacy scoring; pass {} to opt into the default free-only policy.
+// Capability + score routing. Pins override ranking, never hard eligibility checks.
 
 export const WEIGHTS = {
   pass: 0.55,
@@ -60,52 +55,33 @@ export function priorPassRate(row: AgentScoreRow | undefined): number {
   return row.passes / Math.max(1, row.attempts);
 }
 
+export interface RouteChoice { agentId: string; score: number; reasons: string[] }
+
 export function scoreStage(
   stage: StageSpec,
   role: RoleKind,
   agents: RouterAgent[],
   scores: AgentScoreRow[],
-  authors: { executedBy?: string } = {},
-  budgetInput?: BudgetConfigInput
-): Array<{ agentId: string; score: number; reasons: string[] }> {
-  const budget = budgetInput === undefined ? undefined : budgetConfigSchema.parse(budgetInput);
-  const results: Array<{ agentId: string; score: number; reasons: string[] }> = [];
-  const freeAgents = new Set<string>();
-  const now = Date.now();
+  authors: { executedBy?: string } = {}
+): RouteChoice[] {
+  const results: RouteChoice[] = [];
   const authorFamily = agents.find((agent) => agent.status.id === authors.executedBy)?.status.family
     ?? authorFamilyFor(authors.executedBy);
+  const independent = role === 'test' || role === 'review';
   for (const agent of agents) {
-    const eligibility = budgetEligibility(agent.status, role, budget, now);
-    if (!eligibility.eligible) continue;
-    if (eligibility.free) freeAgents.add(agent.status.id);
-    const reasons: string[] = budget ? [eligibility.reason] : [];
-    const row = scores.find((candidate) => candidate.agent === agent.status.id && candidate.role === role);
-    const pass = priorPassRate(row);
-    reasons.push(`pass-rate ${(pass * 100).toFixed(0)}%`);
-    const cost = (1 - agent.status.costClass) * WEIGHTS.cost;
-    const speed = (1 - agent.status.latencyClass) * WEIGHTS.speed;
-    const loadPenalty = WEIGHTS.load * agent.currentLoad;
-    const independent = role === 'test' || role === 'review';
+    if (!eligibility(agent.status, role).eligible) continue;
+    const pass = priorPassRate(scores.find((row) => row.agent === agent.status.id && row.role === role));
     const familyPenalty = independent
       ? independentVerificationPenalty(agent.status.id, authorFamily, new Map(), agent.status.family)
       : 0;
-    const score = Number(
-      (
-        WEIGHTS.pass * pass + cost + speed - loadPenalty - familyPenalty
-      ).toFixed(4)
-    );
-    if (budget && familyPenalty > 0) continue;
+    const reasons = [`pass-rate ${(pass * 100).toFixed(0)}%`];
     if (familyPenalty > 0) reasons.push('same family as author');
     if (agent.currentLoad > 0) reasons.push(`load ${agent.currentLoad.toFixed(2)}`);
-    results.push({ agentId: agent.status.id, score, reasons });
+    const score = WEIGHTS.pass * pass + (1 - agent.status.costClass) * WEIGHTS.cost +
+      (1 - agent.status.latencyClass) * WEIGHTS.speed - WEIGHTS.load * agent.currentLoad - familyPenalty;
+    results.push({ agentId: agent.status.id, score: Number(score.toFixed(4)), reasons });
   }
-  results.sort((left, right) => {
-    if (budget?.policy === 'free-first') {
-      const freePreference = Number(freeAgents.has(right.agentId)) - Number(freeAgents.has(left.agentId));
-      if (freePreference !== 0) return freePreference;
-    }
-    return right.score - left.score;
-  });
+  results.sort((left, right) => right.score - left.score);
   const pinnedIndex = results.findIndex((result) => result.agentId === stage.agentId);
   if (pinnedIndex >= 0) {
     const [pinned] = results.splice(pinnedIndex, 1);
@@ -115,24 +91,14 @@ export function scoreStage(
   return results;
 }
 
-/**
- * Pass settings.budget ?? {} as the sixth argument to enable conservative defaults.
- * Budget-aware routing returns undefined if no supplied agent is eligible; callers
- * must not replace that result with an unchecked agent. Eligible pins override
- * policy ranking. The caller owns spend/quota accounting and dispatch reservations.
- */
+/** The manual fallback is for classic pipelines; team runs reject it in the engine. */
 export function pickAgent(
   stage: StageSpec,
   role: RoleKind,
   agents: RouterAgent[],
   scores: AgentScoreRow[],
-  authors: { executedBy?: string } = {},
-  budgetInput?: BudgetConfigInput
-): { agentId: string; score: number; reasons: string[] } | undefined {
-  const ranked = scoreStage(stage, role, agents, scores, authors, budgetInput);
-  if (ranked.length === 0 && budgetInput === undefined) {
-    // Compatibility only: policy-aware callers must supply an eligible manual slot.
-    return { agentId: 'manual', score: 0, reasons: ['no detected agent for this role — manual fallback'] };
-  }
-  return ranked[0];
+  authors: { executedBy?: string } = {}
+): RouteChoice {
+  return scoreStage(stage, role, agents, scores, authors)[0]
+    ?? { agentId: 'manual', score: 0, reasons: ['no detected agent for this role — manual fallback'] };
 }

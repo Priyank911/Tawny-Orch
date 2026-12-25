@@ -13,12 +13,17 @@ export interface GateRunnerContext {
   cwd: string;
 }
 
+// Dependency folders are skipped when Git does not track them, so a project without
+// a .gitignore does not make every check hash a hundred thousand files.
+const UNTRACKED = ['ls-files', '--others', '--exclude-standard',
+  ...['node_modules/', '.venv/', 'venv/', '__pycache__/'].map((folder) => `--exclude=${folder}`), '-z'];
+
 export function changedFilesSince(cwd: string, baseBranch: string): string[] | 'not-git' {
   if (!hasGitDirectory(cwd)) return 'not-git';
   // Deliberately propagate git errors: an invalid base is not a non-git checkout.
   const tracked = git(cwd, ['diff', '--no-ext-diff', '--name-only', '-z', baseBranch, '--']).split('\0').filter(Boolean);
   const staged = git(cwd, ['diff', '--cached', '--no-ext-diff', '--name-only', '-z', baseBranch, '--']).split('\0').filter(Boolean);
-  const untracked = git(cwd, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
+  const untracked = git(cwd, UNTRACKED).split('\0').filter(Boolean);
   return [...new Set([...tracked, ...staged, ...untracked.filter((file) => !engineGenerated(file))])].sort();
 }
 
@@ -46,7 +51,7 @@ export function workspaceFacts(cwd: string): WorkspaceFacts {
     facts.index = git(cwd, ['ls-files', '--stage', '-z']) + '\nSTATUS\n' +
       git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=no']);
     const tracked = git(cwd, ['ls-files', '-z']).split('\0').filter(Boolean);
-    const untracked = git(cwd, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
+    const untracked = git(cwd, UNTRACKED).split('\0').filter(Boolean);
     files = [...new Set([...tracked, ...untracked.filter((file) => !engineGenerated(file))])];
   } else {
     files = [];

@@ -10,7 +10,7 @@ import { readVerifiedPacket } from '../src/main/orchestrator/packets';
 import { git } from '../src/main/orchestrator/worktree';
 import { runDir } from '../src/main/orchestrator/store';
 import { saveScores } from '../src/main/orchestrator/scores';
-import { agentResultsSchema, agentStatusSchema, budgetConfigSchema, stageSpecSchema, type AgentStatus, type ArtifactBundle, type BudgetConfig, type RunSnapshot, type StageSpec } from '../src/shared/contracts';
+import { agentResultsSchema, agentStatusSchema, stageSpecSchema, type AgentStatus, type ArtifactBundle, type RunSnapshot, type StageSpec } from '../src/shared/contracts';
 
 vi.setConfig({ testTimeout: 45_000, hookTimeout: 30_000 });
 const sha = (body: string): string => createHash('sha256').update(body).digest('hex');
@@ -58,7 +58,6 @@ describe('offline mid-task failover with real git', () => {
   let project: string;
   let engine: OrchestratorEngine;
   let statuses: AgentStatus[];
-  let budget: BudgetConfig;
   let calls: AdapterContext[];
   let act: (ctx: AdapterContext) => ArtifactBundle | Promise<ArtifactBundle>;
   let onUpdate: (run: RunSnapshot) => void;
@@ -82,7 +81,6 @@ describe('offline mid-task failover with real git', () => {
     git(project, ['add', '.']);
     git(project, ['commit', '-m', 'Offline fixture']);
     statuses = [status('free-a', 'anthropic'), status('free-b', 'google', 0.2)];
-    budget = budgetConfigSchema.parse({ entitlements: Object.fromEntries(['free-a', 'free-b', 'free-c', 'free-d'].map((id) => [id, { kind: 'free', userConfirmed: true, remainingRequests: 10 }])) });
     calls = [];
     act = () => success();
     onUpdate = () => {};
@@ -92,7 +90,7 @@ describe('offline mid-task failover with real git', () => {
       async collect(handle) { return act(handle.ctx); }, async cancel() {}
     };
     engine = new OrchestratorEngine({ userDataDir: root, onRunUpdate: (run) => onUpdate(run),
-      budgetFor: () => budget, agentsFor: () => statuses, adapterFor: () => adapter });
+      agentsFor: () => statuses, adapterFor: () => adapter });
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -181,20 +179,6 @@ describe('offline mid-task failover with real git', () => {
     expect(state.status).toBe('escalated');
     expect((await continuation(state)).selected_replacement).toBeNull();
     expect(state.stages[0].failureReason).toContain('No different compatible external agent');
-  });
-
-  it.each(['paid', 'entitlement-exhausted', 'expired'] as const)('does not use legacy %s settings to block agent failover', async (kind) => {
-    if (kind === 'paid') {
-      budget.policy = 'quality-first'; budget.maxUsd = 100;
-      budget.entitlements['free-b'] = { kind: 'paid', userConfirmed: true, maxCostUsd: 0.1 };
-    }
-    if (kind === 'entitlement-exhausted') budget.entitlements['free-b'].remainingRequests = 0;
-    if (kind === 'expired') budget.entitlements['free-b'].expiresAt = '2020-01-01T00:00:00.000Z';
-    act = (ctx) => ctx.contract.agentId === 'free-a' ? limited() : success();
-    const state = await finish(await create());
-    expect(calls.map((ctx) => ctx.contract.agentId)).toEqual(['free-a', 'free-b']);
-    expect(state.status).toBe('done');
-    expect(state.stages[0].agentId).toBe('free-b');
   });
 
   it('excludes exhausted IDs from subsequent automatic stages, not just the interrupted attempt', async () => {

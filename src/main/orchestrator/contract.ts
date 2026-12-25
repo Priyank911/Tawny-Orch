@@ -1,4 +1,6 @@
 import type { MemoryEntry, RunSnapshot, StageRuntime, TaskContract } from '../../shared/contracts';
+import { ROLE_PROFILES, workersOf } from '../../shared/team';
+import { CEO_STAGE_ID } from './team';
 
 export const ROLE_TIMEOUT_MINUTES: Record<string, number> = {
   research: 10,
@@ -52,7 +54,10 @@ export function buildContract(inputs: ContractInputs): TaskContract {
     stageId: stage.spec.id,
     role: stage.spec.role,
     agentId: stage.agentId ?? 'manual',
-    goal: `${ROLE_GOAL_PREFIX[stage.spec.role] ?? stage.spec.role} ${run.goal}`,
+    brain: stage.spec.brain,
+    model: stage.spec.model,
+    office: officeFor(run, stage),
+    goal: run.team ? run.goal : `${ROLE_GOAL_PREFIX[stage.spec.role] ?? stage.spec.role} ${run.goal}`,
     projectPath: run.projectPath,
     projectName: run.projectName,
     worktreePath: inputs.worktreePath,
@@ -83,6 +88,20 @@ export function buildContract(inputs: ContractInputs): TaskContract {
           ? 'The delivery summary becomes the run report; be concrete and complete.'
           : 'Return the JSON object as your final response. Tawny validates and writes the result artifact after your process exits.'
     }
+  };
+}
+
+function officeFor(run: RunSnapshot, stage: StageRuntime): TaskContract['office'] {
+  const you = run.team?.members.find((member) => member.id === stage.spec.assigneeId);
+  if (!run.team || !you) return undefined;
+  return {
+    you: you.name,
+    title: ROLE_PROFILES[you.role].title,
+    brief: stage.spec.brief ?? '',
+    // Only the CEO needs to know who else works here.
+    roster: stage.spec.id === CEO_STAGE_ID ? workersOf(run.team).map((member) => ({
+      id: member.id, name: member.name, title: ROLE_PROFILES[member.role].title, skills: ROLE_PROFILES[member.role].skills
+    })) : []
   };
 }
 

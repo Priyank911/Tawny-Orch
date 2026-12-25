@@ -5,6 +5,15 @@ import { readVerifiedPacket, redactSecrets } from './packets';
 const quoted = (text: string): string => text.split('\n').map((line) => `    ${line}`).join('\n');
 const oneLine = (text: string): string => text.replace(/[\r\n]+/g, ' ');
 
+function tokenLine(run: RunSnapshot): string {
+  const measured = run.stages.filter((stage) => stage.tokens);
+  if (!measured.length) return '- Cost / tokens: unavailable (not measured; not assumed free)';
+  const input = measured.reduce((sum, stage) => sum + stage.tokens!.input, 0);
+  const output = measured.reduce((sum, stage) => sum + stage.tokens!.output, 0);
+  const missing = run.stages.filter((stage) => stage.startedAt && !stage.tokens).length;
+  return `- Tokens reported by the CLIs: ${input} in, ${output} out${missing ? ` (${missing} stage(s) did not report usage)` : ''}`;
+}
+
 /** Reports distinguish observed facts, agent claims, skipped work and unavailable telemetry. */
 export async function runReport(run: RunSnapshot): Promise<string> {
   const selectedProjectWorkspace = run.stages.some((stage) => stage.artifacts.some((artifact) => artifact.name === 'workspace_mode' && artifact.path === 'selected-project'));
@@ -12,7 +21,7 @@ export async function runReport(run: RunSnapshot): Promise<string> {
     '# Tawny Orch run report', '', `- Run: ${run.id}`, `- Status: ${run.status}`,
     `- Goal: ${run.goal}`, `- Project: ${run.projectName} (${run.projectPath})`,
     `- Created: ${run.createdAt}`, `- Updated: ${run.updatedAt ?? 'unknown'}`,
-    '- Cost / tokens: unavailable (not measured; not assumed free)',
+    tokenLine(run),
     selectedProjectWorkspace
       ? '- Agents worked directly in the selected project folder; the recorded file gates describe what changed there.'
       : run.publishedOutputs.length

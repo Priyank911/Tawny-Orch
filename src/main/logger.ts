@@ -31,8 +31,11 @@ export function logPipeline(input: LogPipelineInput): void {
   if (logs.length > MAX_IN_MEMORY) {
     logs.splice(0, logs.length - MAX_IN_MEMORY);
   }
-  console.log(`[tawny-orch] ${entry.level}: ${entry.event} ${entry.message}`);
-  persist(entry);
+  // CLI output already has its own session log. Repeating it here would only fill the disk.
+  if (entry.event !== 'agent.session.output') {
+    console.log(`[tawny-orch] ${entry.level}: ${entry.event} ${entry.message}`);
+    persist(entry);
+  }
   try {
     rendererSink?.(entry);
   } catch {

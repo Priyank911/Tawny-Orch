@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDaemonClient, type DaemonClient } from '../src/main/daemon/client';
 import { createDaemonServer, type DaemonEngine, type DaemonEngineDeps } from '../src/main/daemon/server';
 import { PROTOCOL_VERSION, encode, type Transport } from '../src/main/daemon/protocol';
-import { budgetConfigSchema, type RunSnapshot } from '../src/shared/contracts';
+import type { RunSnapshot } from '../src/shared/contracts';
 
 const run = (id = 'run-test', status: RunSnapshot['status'] = 'pending'): RunSnapshot => ({
   id, status, goal: 'Test', projectPath: 'D:/project', projectName: 'project', templateId: 'manual',
@@ -88,27 +88,23 @@ describe('daemon JSON-RPC client and server', () => {
     expect(client.runsRootDir()).toMatch(/orchestrator[\\/]runs$/);
   });
 
-  it('keeps the legacy budget RPC compatible without attaching policy to the engine', async () => {
-    const h = harness();
-    const client = clientFor(h, { budgetFor: () => budgetConfigSchema.parse({ policy: 'free-only' }) });
+  it('tells the shell when a running engine disappears', async () => {
+    const lost = harness();
+    const onDisconnect = vi.fn();
+    const client = clientFor(lost, { onDisconnect });
     await client.start();
-    await client.createRun({ goal: 'Test', projectPath: 'D:/project', stages: [run().stages[0].spec], templateId: 'manual' });
-    expect(h.deps().budgetFor).toBeUndefined();
-    expect(h.outbound).toContainEqual(expect.objectContaining({ method: 'createRun' }));
-    await client.startRun('run-test');
-    expect(h.deps().budgetFor).toBeUndefined();
-    await client.updateBudget();
-    expect(h.deps().budgetFor).toBeUndefined();
+    lost.close();
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    await client.stop();
+    expect(onDisconnect).toHaveBeenCalledOnce();
   });
 
-  it('requires configuration and a valid budget object for the updateBudget RPC', async () => {
-    const responses: Array<{ error: { code: number } }> = [];
-    const server = createDaemonServer({ send: (wire) => responses.push(JSON.parse(wire)), createEngine: () => harness().engine });
-    for (const [id, params] of [
-      [1, { budget: budgetConfigSchema.parse({}) }], [2, {}], [3, { budget: null }],
-      [4, { budget: { policy: 'invalid' } }]
-    ] as const) await server.receive(JSON.stringify({ jsonrpc: '2.0', id, method: 'updateBudget', params }));
-    expect(responses.map((response) => response.error.code)).toEqual([-32003, -32602, -32602, -32602]);
+  it('stays quiet when the engine was asked to stop', async () => {
+    const onDisconnect = vi.fn();
+    const client = clientFor(harness(), { onDisconnect });
+    await client.start();
+    await client.stop();
+    expect(onDisconnect).not.toHaveBeenCalled();
   });
 
   it('recovers pending and interrupted runs but never restarts terminal or escalated runs', async () => {

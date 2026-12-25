@@ -92,10 +92,3 @@ export async function writeMemoryEntries(
   }
   return written;
 }
-
-// Used by the engine: gate failures immediately become durable lessons.
-export function failureEntries(runId: string, failures: string[]): Array<{ category: MemoryCategory; content: string; sourceRunId: string }> {
-  return failures
-    .filter((reason) => reason.trim().length > 0)
-    .map((reason) => ({ category: 'failures' as MemoryCategory, content: reason.slice(0, MAX_ENTRY_CHARS), sourceRunId: runId }));
-}

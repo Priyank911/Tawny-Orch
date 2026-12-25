@@ -98,8 +98,6 @@ export function createDaemonServer(options: ServerOptions) {
     }
     if (!engine || !ready) throw new DaemonRpcError(-32003, 'Daemon is not configured');
     switch (method) {
-      // Kept as a protocol compatibility no-op for clients from earlier builds.
-      case 'updateBudget': return null;
       case 'createRun': return engine.createRun((params as Params<'createRun'>).input);
       case 'listRuns': return engine.listRuns();
       case 'loadRunById': return engine.loadRunById((params as Params<'loadRunById'>).runId);

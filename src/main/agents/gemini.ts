@@ -1,6 +1,6 @@
-﻿import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
+import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
 import type { ArtifactBundle } from '../../shared/contracts';
-import { abort, isReadOnlyContract, runHeadless, type HeadlessPlan } from './headless';
+import { abort, isReadOnlyContract, modelArgs, runHeadless, type HeadlessPlan } from './headless';
 import { parseGeminiJson, parseSessionId } from './childRunner';
 
 const plan: HeadlessPlan = {
@@ -8,7 +8,7 @@ const plan: HeadlessPlan = {
   // geminicli.com/docs/cli/cli-reference: -p appends to piped stdin and
   // forces non-interactive mode. Plan mode can still write internal plan files.
   args: (contract) => ['--approval-mode', isReadOnlyContract(contract) ? 'plan' : 'auto_edit',
-    '--output-format', 'json', '-p', 'Follow the task contract supplied on stdin. Do not escalate permissions.'],
+    ...modelArgs(contract, '-m'), '--output-format', 'json', '-p', 'Follow the task contract supplied on stdin. Do not escalate permissions.'],
   parse: parseGeminiJson,
   sessionId: parseSessionId
 };
@@ -29,5 +29,3 @@ export const geminiAdapter: AgentAdapter = {
     abort(handle.ctx.contract);
   }
 };
-
-

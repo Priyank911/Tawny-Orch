@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildContract, maxAttemptsFor, ROLE_TIMEOUT_MINUTES } from '../src/main/orchestrator/contract';
 import { contractMarkdown, imperativePrompt } from '../src/main/orchestrator/prompts';
-import { BASE_TEMPLATES, templateById } from '../src/main/orchestrator/templates';
 import type { RunSnapshot, StageRuntime, StageSpec } from '../src/shared/contracts';
 
 function stageSpec(overrides: Partial<StageSpec> = {}): StageSpec {
@@ -34,33 +33,6 @@ function run(stages: StageRuntime[]): RunSnapshot {
     stages
   };
 }
-
-describe('pipeline templates', () => {
-  it('ships four templates with the six canonical roles', () => {
-    expect(BASE_TEMPLATES.length).toBeGreaterThanOrEqual(4);
-    for (const template of BASE_TEMPLATES) {
-      const roles = template.stages.map((stage) => stage.role);
-      for (const role of ['research', 'plan', 'execute', 'test', 'review', 'deliver']) {
-        expect(roles).toContain(role);
-      }
-    }
-  });
-
-  it('template lookup is safe', () => {
-    expect(templateById('solo')?.stages.length).toBe(6);
-    expect(templateById('nope')).toBeUndefined();
-  });
-
-  it('test and review stay on a different family than execute in cross-vendor', () => {
-    const template = templateById('cross-vendor');
-    const executeFamily = 'openai';
-    const executor = template?.stages.find((stage) => stage.role === 'execute')?.agentId;
-    expect(executor).toBe('codex');
-    expect(executeFamily).toBe('openai');
-    expect(template?.stages.find((stage) => stage.role === 'test')?.agentId).not.toBe(executor);
-    expect(template?.stages.find((stage) => stage.role === 'review')?.agentId).not.toBe(executor);
-  });
-});
 
 describe('contract builder', () => {
   it('embeds goal prefix, scope, and strict output path', () => {
