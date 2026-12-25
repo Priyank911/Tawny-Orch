@@ -103,7 +103,7 @@ export const agentCatalog: AgentCatalogEntry[] = [
     family: 'other',
     command: 'muse',
     versionArg: ['--version'],
-    installHint: 'Muse Code may not have a public CLI - please check its installation documentation',
+    installHint: 'No public command-line version is known yet.',
     costClass: 0.5,
     latencyClass: 0.7,
     roles: ['execute', 'research']

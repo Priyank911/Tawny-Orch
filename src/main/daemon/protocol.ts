@@ -1,31 +1,31 @@
 import { z } from 'zod';
 import {
-  budgetConfigSchema, orchEventSchema, pipelineLogSchema, runSnapshotSchema, stageSpecSchema
+  orchEventSchema, pipelineLogSchema, runSnapshotSchema, stageSpecSchema
 } from '../../shared/contracts';
+import { teamSchema } from '../../shared/team';
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 const runId = z.string().min(1).refine((value) => !/[\\/]/.test(value) && value !== '.' && value !== '..', 'Invalid run ID');
-const budget = budgetConfigSchema.optional();
 const empty = z.object({}).strict();
 
 export const paramsSchemas = {
-  configure: z.object({ userDataDir: z.string().min(1), protocolVersion: z.literal(PROTOCOL_VERSION), budget }).strict(),
+  configure: z.object({ userDataDir: z.string().min(1), protocolVersion: z.literal(PROTOCOL_VERSION) }).strict(),
   createRun: z.object({
     input: z.object({
       goal: z.string().min(1), projectPath: z.string().min(1), projectName: z.string().optional(),
-      stages: z.array(stageSpecSchema).min(1), templateId: z.string(), branchPrefix: z.string().optional()
-    }).strict(), budget
+      stages: z.array(stageSpecSchema).optional(), team: teamSchema.optional(),
+      templateId: z.string().optional(), branchPrefix: z.string().optional()
+    }).strict()
   }).strict(),
-  updateBudget: z.object({ budget: budgetConfigSchema }).strict(),
   listRuns: empty,
   loadRunById: z.object({ runId }).strict(),
-  startRun: z.object({ runId, budget }).strict(),
+  startRun: z.object({ runId }).strict(),
   cancelRun: z.object({ runId }).strict(),
   escalateStage: z.object({
     input: z.object({
       runId, stageId: z.string().min(1), reassignAgentId: z.string().nullable().optional(),
       manualComplete: z.boolean().optional(), manualSummary: z.string().optional(), skipStage: z.boolean().optional()
-    }).strict(), budget
+    }).strict()
   }).strict(),
   shutdown: empty
 };
@@ -33,7 +33,6 @@ export const paramsSchemas = {
 export const resultSchemas = {
   configure: z.object({ protocolVersion: z.literal(PROTOCOL_VERSION), recoveredRunIds: z.array(runId) }).strict(),
   createRun: runSnapshotSchema,
-  updateBudget: z.null(),
   listRuns: z.array(runSnapshotSchema),
   loadRunById: runSnapshotSchema.nullable(),
   startRun: z.null(),

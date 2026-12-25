@@ -3,22 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 
-export interface WorkspacePlan {
-  usesWorktree: boolean;
-  branch?: string;
-  cwd: string;
-}
-
 export function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['--no-pager', ...args], {
     cwd, windowsHide: true, timeout: 20_000, maxBuffer: 16 * 1024 * 1024,
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
   });
-}
-
-export function needsWorktree(role: string, isGit: boolean): boolean {
-  return isGit && (role === 'execute' || role === 'test');
 }
 
 export function worktreeDirectory(userDataDir: string, projectPath: string, runId: string, stageId: string): string {

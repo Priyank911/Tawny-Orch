@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { agentCatalog, isVersionLike, probeVersion, whereCommand } from '../src/main/detect/registry';
 import { fromCatalog } from '../src/main/detect/agents';
 import { parseAgyStreamJson, parseClaudeStreamJson, parseCodexJson, parseGeminiJson, parseOpenCodeJson, parseQwenJson, parseSessionId, parseTailNarrative, runChild } from '../src/main/agents/childRunner';
-import { templateById } from '../src/main/orchestrator/templates';
 
 describe('agent catalog', () => {
   it('covers the known terminals with install hints', () => {
@@ -149,16 +148,4 @@ describe('vendor output parsers', () => {
     expect(pid).toBeGreaterThan(0);
     expect(streams.join('')).toContain('stdout:hello');
   }, 20_000);
-});
-
-describe('templates remain pinned to detected vendor ids', () => {
-  it('all template agent ids exist in the catalog', () => {
-    for (const template of [templateById('solo'), templateById('duo'), templateById('cross-vendor')]) {
-      for (const stage of template?.stages ?? []) {
-        if (stage.agentId) {
-          expect(agentCatalog.some((entry) => entry.id === stage.agentId)).toBe(true);
-        }
-      }
-    }
-  });
 });

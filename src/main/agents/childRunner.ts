@@ -407,3 +407,64 @@ export function parseTailNarrative(stdout: string, maxChars = 2000): { summary: 
   const isFailure = /\b(error|failed|exception)\b/i.test(summary) && /(?:^|[\s.])error/i.test(summary);
   return summary ? { summary, isFailure } : { summary: '', isFailure: true };
 }
+
+type UsageRecord = Record<string, unknown>;
+const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0);
+const record = (value: unknown): UsageRecord | undefined => (value && typeof value === 'object' && !Array.isArray(value) ? value as UsageRecord : undefined);
+
+/** Tokens a CLI reported about itself. Undefined means "not reported", never "free". */
+export function parseTokenUsage(stdout: string): { input: number; output: number } | undefined {
+  let input = 0;
+  let output = 0;
+  let seen = false;
+  const add = (usage: UsageRecord): void => {
+    seen = true;
+    input += count(usage.input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.cache_read_input_tokens);
+    output += count(usage.output_tokens);
+  };
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith('{')) continue;
+    let event: UsageRecord | undefined;
+    try { event = record(JSON.parse(line)); } catch { continue; }
+    if (!event) continue;
+    const usage = record(event.usage);
+    // Claude Code totals the session in its result event; Codex reports once per turn.
+    if (usage && (event.type === 'result' || event.type === 'turn.completed')) add(usage);
+    const part = record(event.part);
+    const tokens = record(part?.tokens);
+    if (event.type === 'step_finish' && tokens) {
+      const cache = record(tokens.cache);
+      seen = true;
+      input += count(tokens.input) + count(cache?.read) + count(cache?.write);
+      output += count(tokens.output) + count(tokens.reasoning);
+    }
+  }
+  return seen ? { input, output } : undefined;
+}
+
+export type Refusal = 'quota exhausted' | 'signed out';
+
+const LIMIT_TEXT = /^(?:you(?:'|\u2019)ve hit your\b.*\blimit|claude (?:ai )?usage limit reached)/i;
+const SIGNED_OUT_TEXT = /^(?:(?:unexpected status )?401 unauthorized|unauthori[sz]ed\b|invalid api key|not logged in|failed to authenticate|authentication (?:failed|required)|please run \/login|oauth token (?:has )?(?:expired|been revoked))/i;
+
+/**
+ * Many CLIs report "limit reached" or "not signed in" as an error event on stdout.
+ * Only the CLI's own last error event counts, never words the model wrote.
+ */
+export function refusalFrom(stdout: string): Refusal | undefined {
+  for (const line of stdout.split(/\r?\n/).reverse()) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const event = record(JSON.parse(line));
+      const failed = event?.type === 'error' || event?.type === 'turn.failed' || (event?.type === 'result' && event.is_error === true);
+      if (!event || !failed) { if (event?.type === 'result') return undefined; continue; }
+      const error = record(event.error);
+      const data = record(error?.data);
+      const status = Number(event.api_error_status ?? data?.statusCode ?? error?.status ?? event.status);
+      const text = String(event.result ?? data?.message ?? error?.message ?? event.message ?? (typeof event.error === 'string' ? event.error : ''));
+      if (status === 429 || LIMIT_TEXT.test(text)) return 'quota exhausted';
+      if (status === 401 || error?.name === 'ProviderAuthError' || SIGNED_OUT_TEXT.test(text)) return 'signed out';
+    } catch { /* Not a JSON event. */ }
+  }
+  return undefined;
+}

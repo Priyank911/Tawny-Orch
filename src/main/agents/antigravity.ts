@@ -1,12 +1,12 @@
 import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
 import type { ArtifactBundle } from '../../shared/contracts';
-import { abort, runHeadless, type HeadlessPlan } from './headless';
+import { abort, modelArgs, runHeadless, type HeadlessPlan } from './headless';
 import { parseAgyStreamJson, parseSessionId } from './childRunner';
 
 const plan: HeadlessPlan = {
   commandLine: 'agy',
   // Headless mode uses the CLI's configured permission policy. Do not bypass it.
-  args: ['-p', 'CONTRACT_PROMPT', '--output-format', 'stream-json'],
+  args: (contract) => ['-p', 'CONTRACT_PROMPT', '--output-format', 'stream-json', ...modelArgs(contract, '--model')],
   parse: parseAgyStreamJson,
   sessionId: parseSessionId
 };

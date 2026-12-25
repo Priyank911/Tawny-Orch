@@ -1,6 +1,6 @@
 import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
-import type { ArtifactBundle, AgentTier } from '../../shared/contracts';
-import { abort, isReadOnlyContract, runHeadless, type HeadlessPlan } from './headless';
+import type { ArtifactBundle } from '../../shared/contracts';
+import { abort, isReadOnlyContract, modelArgs, runHeadless, type HeadlessPlan } from './headless';
 import { parseClaudeStreamJson, parseSessionId } from './childRunner';
 
 const plan: HeadlessPlan = {
@@ -10,7 +10,8 @@ const plan: HeadlessPlan = {
   args: (contract) => ['-p', '--output-format', 'stream-json', '--verbose',
     '--permission-mode', isReadOnlyContract(contract) ? 'plan' : 'acceptEdits',
     '--tools', isReadOnlyContract(contract) ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write',
-    '--disallowedTools', 'mcp__*', '--strict-mcp-config', '--max-turns', '60'],
+    '--disallowedTools', 'mcp__*', '--strict-mcp-config', '--max-turns', '60',
+    ...modelArgs(contract, '--model', { high: ['--model', 'opus'], normal: ['--model', 'sonnet'], light: ['--model', 'haiku'] })],
   parse: parseClaudeStreamJson,
   sessionId: parseSessionId
 };
@@ -31,5 +32,3 @@ export const claudeCodeAdapter: AgentAdapter = {
     abort(handle.ctx.contract);
   }
 };
-
-export const claudeCodeTier: AgentTier = 'A';

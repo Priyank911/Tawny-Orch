@@ -60,10 +60,8 @@ app.whenReady().then(async () => {
     await wait(100);
   }
   const interrupted = await client.loadRunById('run-running');
-  await client.updateBudget();
-  const afterBudgetUpdate = await client.loadRunById('run-pending');
   await client.stop();
-  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ runs, interrupted, afterBudgetUpdate, notifications, errors }));
+  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ runs, interrupted, notifications, errors }));
   clearTimeout(deadline);
   app.exit(0);
 }).catch(async error => { console.error(error); await client.stop().catch(() => {}); app.exit(1); });
@@ -84,11 +82,6 @@ app.whenReady().then(async () => {
       expect(result.interrupted.stages[0].failureReason).toContain('Interrupted attempt preserved');
       const pending = result.runs.find((run: RunSnapshot) => run.id === 'run-pending');
       expect(pending.stages[0].status).toBe('running');
-      // Preparation may still publish baseline artifacts; policy refresh must preserve the attempt lifecycle.
-      expect(result.afterBudgetUpdate).toMatchObject({
-        id: pending.id, status: 'running',
-        stages: [{ status: 'running', attempt: pending.stages[0].attempt, agentId: 'manual' }]
-      });
       for (const status of ['done', 'cancelled', 'escalated']) {
         expect(result.runs.find((run: RunSnapshot) => run.id === `run-${status}`).status).toBe(status);
       }

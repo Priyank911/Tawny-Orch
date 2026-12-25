@@ -1,11 +1,12 @@
 import {
-  agentCatalog, catalogEntry, isVersionLike, probeVersion, whereCommand, type AgentCatalogEntry
+  agentCatalog, isVersionLike, probeVersion, whereCommand, type AgentCatalogEntry
 } from './registry';
 import type { AgentStatus } from '../../shared/contracts';
 
-const DETECT_CACHE_TTL_MS = 15_000;
+const DETECT_CACHE_TTL_MS = 60_000;
 let cache: AgentStatus[] = [];
 let cacheAt = 0;
+let inFlight: Promise<AgentStatus[]> | undefined;
 
 export function fromCatalog(entry: AgentCatalogEntry, detected: boolean, version = '', health: AgentStatus['health'] = 'ready'): AgentStatus {
   return {
@@ -23,49 +24,22 @@ export function fromCatalog(entry: AgentCatalogEntry, detected: boolean, version
   };
 }
 
-export async function detectAgents(force = false): Promise<AgentStatus[]> {
-  if (!force && cache.length > 0 && Date.now() - cacheAt < DETECT_CACHE_TTL_MS) {
-    return cache;
-  }
-  const results: AgentStatus[] = [];
-  for (const entry of agentCatalog) {
-    if (!entry.command) {
-      // Manual slot: always available.
-      results.push(fromCatalog(entry, true));
-      continue;
-    }
-    const onPath = await whereCommand(entry.command);
-    if (!onPath) {
-      results.push(fromCatalog(entry, false, '', 'not_installed'));
-      continue;
-    }
-    const version = entry.versionArg ? await probeVersion(entry) : '';
-    const healthy = entry.versionArg ? version.length > 0 && isVersionLike(version) : true;
-    results.push(
-      fromCatalog(
-        entry,
-        healthy,
-        version,
-        healthy ? 'ready' : 'probe_failed'
-      )
-    );
-  }
-  cache = results;
-  cacheAt = Date.now();
-  return results;
+async function probe(entry: AgentCatalogEntry): Promise<AgentStatus> {
+  // Manual slot: always available.
+  if (!entry.command) return fromCatalog(entry, true);
+  if (!await whereCommand(entry.command)) return fromCatalog(entry, false, '', 'not_installed');
+  const version = entry.versionArg ? await probeVersion(entry) : '';
+  const healthy = entry.versionArg ? version.length > 0 && isVersionLike(version) : true;
+  return fromCatalog(entry, healthy, version, healthy ? 'ready' : 'probe_failed');
 }
 
-export function cachedAgents(): AgentStatus[] {
-  return cache;
-}
-
-export function agentLabel(agentId: string): string {
-  return catalogEntry(agentId)?.label ?? agentId;
-}
-
-export function isAgentDetected(agentId: string, agents?: AgentStatus[]): boolean {
-  if (agentId === 'manual') return true;
-  const list = agents ?? cachedAgents();
-  if (list.length === 0) return true; // never block routing during boot
-  return list.some((status) => status.id === agentId && status.detected);
+/** Callers that arrive while a probe is running share it instead of spawning every CLI again. */
+export function detectAgents(force = false): Promise<AgentStatus[]> {
+  if (!force && cache.length > 0 && Date.now() - cacheAt < DETECT_CACHE_TTL_MS) return Promise.resolve(cache);
+  inFlight ??= Promise.all(agentCatalog.map(probe)).then((results) => {
+    cache = results;
+    cacheAt = Date.now();
+    return results;
+  }).finally(() => { inFlight = undefined; });
+  return inFlight;
 }

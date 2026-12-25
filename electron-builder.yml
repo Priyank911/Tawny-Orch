@@ -14,7 +14,7 @@ publish:
 asar: true
 artifactName: Tawny-Orch-${version}-${os}-${arch}.${ext}
 win:
-  icon: build/icon.svg
+  icon: build/icon.ico
   signExecutable: false
   target:
     - target: nsis
@@ -27,6 +27,7 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
 mac:
+  icon: build/icon.png
   identity: null
   hardenedRuntime: false
   target:
@@ -34,6 +35,7 @@ mac:
       arch:
         - universal
 linux:
+  icon: build/icon.png
   category: Development
   target:
     - target: AppImage

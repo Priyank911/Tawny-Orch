@@ -5,26 +5,31 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, rm, realpath, stat, lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
-  AgentStatus, ArtifactBundle, BudgetConfig, GateResult, RunSnapshot, StageRuntime, StageSpec, TaskContract
+  AgentStatus, ArtifactBundle, GateResult, RunSnapshot, StageRuntime, StageSpec, TaskContract
 } from '../../shared/contracts';
 import { agentResultsSchema, stageSpecSchema, PipelineError } from '../../shared/contracts';
 import type { AdapterHandle, AgentAdapter } from '../agents/base';
 import { getAdapter } from '../agents';
 import { aborterFor } from '../agents/headless';
 import { packetPaths, writeManualResult } from '../agents/packet';
-import { buildContract, maxAttemptsFor, workdirFor, ROLE_TIMEOUT_MINUTES } from './contract';
+import { buildContract, maxAttemptsFor, workdirFor } from './contract';
 import { changedFilesSince, scanSecrets, scopeGate, gateResult, workspaceFacts, readOnlyGate, factChanges, type WorkspaceFacts } from './gates';
 import { emitEvent } from './events';
 import { readMemory, writeMemoryEntries } from './memory';
-import { pickAgent } from './router';
-import { budgetEligibility } from './budget';
+import { pickAgent, type RouteChoice } from './router';
+import { eligibility } from './eligibility';
+import {
+  buildCeoStage, CEO_STAGE_ID, fallbackAssignments, nextBatch, readAssignments, readyForWork, stagesFromAssignments
+} from './team';
+import { ceoOf, teamSchema, type Team } from '../../shared/team';
+import { catalogEntry } from '../detect/registry';
 import { classifyQuota, exhaustedAgentIds, failoverCount, MAX_AUTOMATIC_FAILOVERS, writeContinuation, readContinuation, continuationReport, type QuotaSignal } from './continuation';
 import { recordOutcome, loadScores } from './scores';
 import { listRuns, loadRun, runDir, runsRoot, saveRun } from './store';
-import { branchName, hasGitDirectory, worktreeDirectory, ensureWorktree, git } from './worktree';
-import { redactSecrets, safeData, writeVerifiedPacket, readVerifiedPacket } from './packets';
+import { branchName, hasGitDirectory, ensureWorktree, git } from './worktree';
+import { redactSecrets, safeData, writeVerifiedPacket, readVerifiedPacket, type VerifiedPacket } from './packets';
 import { runReport } from './report';
-import { cachedAgents, detectAgents } from '../detect/agents';
+import { detectAgents } from '../detect/agents';
 import { logPipeline } from '../logger';
 import { contractMarkdown } from './prompts';
 import { inferRequestedOutputs, validateOutputPath } from './outputs';
@@ -36,7 +41,6 @@ export interface EngineDeps {
   onRunUpdate: RunListener;
   /** Local injection for deterministic/offline agent integrations. */
   adapterFor?: (agentId: string) => AgentAdapter | undefined;
-  budgetFor?: () => BudgetConfig | undefined;
   agentsFor?: () => AgentStatus[] | Promise<AgentStatus[]>;
 }
 
@@ -47,15 +51,16 @@ const createRunSchema = z.object({
   goal: z.string().trim().min(1).max(8000),
   projectPath: z.string().min(1).refine(isAbsolute, 'Project path must be absolute.'),
   projectName: z.string().optional(),
-  stages: z.array(stageSpecSchema).min(1).max(20).refine(
+  team: teamSchema.optional(),
+  stages: z.array(stageSpecSchema).max(20).default([]).refine(
     // IDs also name files on Windows, where case-only differences collide.
     (stages) => new Set(stages.map((stage) => stage.id.toLowerCase())).size === stages.length,
     'Stage IDs must be unique (case-insensitive).'
   ),
-  templateId: z.string(),
+  templateId: z.string().default('office'),
   branchPrefix: z.string().optional(),
   requestedOutputs: z.array(z.string().max(500)).max(20).optional()
-});
+}).refine((input) => input.team || input.stages.length > 0, 'A run needs a team or at least one stage.');
 
 export class OrchestratorEngine {
   private readonly cancelled = new Set<string>();
@@ -64,6 +69,8 @@ export class OrchestratorEngine {
   private readonly activeHandles = new Map<string, ActiveHandle>();
   private readonly driving = new Set<string>();
   private readonly driverDrains = new Map<string, Promise<void>>();
+  /** One shared snapshot per driven run, so stages running side by side never overwrite each other. */
+  private readonly live = new Map<string, RunSnapshot>();
 
   constructor(private readonly deps: EngineDeps) {}
 
@@ -77,8 +84,9 @@ export class OrchestratorEngine {
     goal: string;
     projectPath: string;
     projectName?: string;
-    stages: StageSpec[];
-    templateId: string;
+    stages?: StageSpec[];
+    team?: Team;
+    templateId?: string;
     branchPrefix?: string;
     requestedOutputs?: string[];
   }): Promise<RunSnapshot> {
@@ -113,16 +121,9 @@ export class OrchestratorEngine {
       publicationIssues: [],
       status: 'pending',
       createdAt: new Date().toISOString(),
-      stages: validated.stages.map((spec) => ({
-        spec,
-        status: 'queued',
-        agentId: spec.agentId ?? null,
-        attempt: 1,
-        summary: '',
-        failureReason: '',
-        gates: [],
-        artifacts: []
-      }))
+      team: validated.team,
+      // A team run starts with the CEO only. Workers get a stage once they are given work.
+      stages: (validated.team ? [buildCeoStage(validated.team)] : validated.stages).map(freshStage)
     };
     await saveRun(this.deps.userDataDir, run);
     await this.emit('run.created', `Run created for ${run.projectName}: ${run.goal}`, runId);
@@ -138,6 +139,10 @@ export class OrchestratorEngine {
     return (await loadRun(this.deps.userDataDir, runId)) ?? null;
   }
 
+  private async load(runId: string): Promise<RunSnapshot | undefined> {
+    return this.live.get(runId) ?? loadRun(this.deps.userDataDir, runId);
+  }
+
   // ------------------------------------------------------------------ driving
 
   async startRun(runId: string): Promise<void> {
@@ -147,10 +152,11 @@ export class OrchestratorEngine {
     const driverDrain = new Promise<void>((resolveWait) => { finishDriver = resolveWait; });
     this.driverDrains.set(runId, driverDrain);
     try {
-      const existing = await loadRun(this.deps.userDataDir, runId);
-      if (existing?.status === 'done' || existing?.status === 'cancelled') return;
-      const interrupted = existing?.stages.find((stage) => ['running', 'gated', 'routed', 'contract_ready', 'retrying'].includes(stage.status));
-      if (existing && interrupted) {
+      const existing = await this.load(runId);
+      if (!existing || existing.status === 'done' || existing.status === 'cancelled') return;
+      this.live.set(runId, existing);
+      const interrupted = existing.stages.find((stage) => ['running', 'gated', 'routed', 'contract_ready', 'retrying'].includes(stage.status));
+      if (interrupted) {
         interrupted.status = 'escalated';
         interrupted.failureReason = 'Interrupted attempt preserved. Confirm the previous agent has stopped, then explicitly reassign/retry; workspace and evidence were retained.';
         existing.status = 'escalated';
@@ -161,7 +167,7 @@ export class OrchestratorEngine {
       }
       await this.driveAll(runId);
     } catch (error) {
-      const failed = await loadRun(this.deps.userDataDir, runId);
+      const failed = await this.load(runId);
       if (failed && failed.status !== 'cancelled') {
         const stage = failed.stages.find((candidate) => ['running', 'routed', 'gated', 'retrying'].includes(candidate.status));
         if (stage) {
@@ -179,13 +185,14 @@ export class OrchestratorEngine {
       throw error;
     } finally {
       this.driving.delete(runId);
+      this.live.delete(runId);
       this.driverDrains.delete(runId);
       finishDriver();
     }
   }
 
   private async driveAll(runId: string): Promise<void> {
-    let run = await loadRun(this.deps.userDataDir, runId);
+    let run = await this.load(runId);
     if (!run) throw new PipelineError('input', 'dispatch', `Unknown run: ${runId}`);
     if (run.status === 'done' || run.status === 'cancelled') return;
     run.status = 'running';
@@ -194,23 +201,28 @@ export class OrchestratorEngine {
     await this.emit('run.started', `Run started with ${run.stages.length} stages.`, runId);
 
     let escalatedOrIncomplete = false;
-    for (let index = 0; index < run.stages.length; index += 1) {
+    while (!this.cancelled.has(runId)) {
+      await this.delegate(run);
+      const batch = nextBatch(run.stages);
+      if (!batch.length) break;
+      const results = await Promise.allSettled(batch.map((index) => this.driveStage(runId, index)));
+      const crashed = results.find((result) => result.status === 'rejected');
+      if (crashed?.status === 'rejected') throw crashed.reason;
       if (this.cancelled.has(runId)) break;
-      const driven = await this.driveStage(runId, index);
-      if (!driven) {
-        if (this.cancelled.has(runId)) break;
-        return;
-      }
-      run = driven;
-      const stage = run.stages[index];
-      if (stage.status !== 'passed' && stage.status !== 'skipped') {
+      if (results.some((result) => result.status === 'fulfilled' && !result.value)) return;
+      run = (await this.load(runId)) ?? run;
+      await this.coverForCeo(run);
+      const finished = batch.map((index) => run!.stages[index]);
+      if (finished.some((stage) => stage.status !== 'passed' && stage.status !== 'skipped')) {
         escalatedOrIncomplete = true;
         break;
       }
-      if (stage.status === 'skipped') this.skippedStages.delete(`${runId}:${stage.spec.id}`);
+      for (const stage of finished) {
+        if (stage.status === 'skipped') this.skippedStages.delete(`${runId}:${stage.spec.id}`);
+      }
     }
     if (this.cancelled.has(runId)) {
-      run = (await loadRun(this.deps.userDataDir, runId)) ?? run;
+      run = (await this.load(runId)) ?? run;
       const now = new Date().toISOString();
       for (const stage of run.stages) {
         if (['running', 'retrying', 'gated', 'routed', 'contract_ready'].includes(stage.status)) {
@@ -225,7 +237,9 @@ export class OrchestratorEngine {
       run.status = 'cancelled';
     } else if (!escalatedOrIncomplete && run.status === 'running') run.status = 'done';
     else if (escalatedOrIncomplete && run.status !== 'cancelled') run.status = 'escalated';
-    if (run.status === 'done' && run.requestedOutputs.length > 0) {
+    // When the CEO answered alone or a person skipped every build job, there is no file to check.
+    const built = !run.team || run.stages.some((stage) => stage.spec.role === 'execute' && stage.status === 'passed');
+    if (run.status === 'done' && run.requestedOutputs.length > 0 && built) {
       const publication = await this.publishRequestedOutputs(run);
       run.publishedOutputs = publication.published;
       run.publicationIssues = publication.issues;
@@ -252,6 +266,48 @@ export class OrchestratorEngine {
     await this.writeFinalReport(run);
   }
 
+  /** Turn the CEO's verified answer into stages for the members it named. Everyone else stays asleep. */
+  private async delegate(run: RunSnapshot): Promise<void> {
+    if (!run.team || run.stages.length > 1) return;
+    const ceo = run.stages[0];
+    if (ceo?.spec.id !== CEO_STAGE_ID || !['passed', 'skipped'].includes(ceo.status)) return;
+    if (ceo.artifacts.some((artifact) => artifact.name === 'answered')) return;
+    const resultPath = ceo.artifacts.find((artifact) => artifact.name === 'agent_result')?.path;
+    const answer = ceo.status === 'passed' && resultPath ? await safeJson(resultPath) as { assignments?: unknown } | undefined : undefined;
+    let assignments = readAssignments(answer?.assignments);
+    if (assignments && assignments.length === 0) {
+      // A question the CEO already answered needs no workers at all.
+      ceo.artifacts.push({ name: 'answered', path: 'ceo' });
+      await persistRun(this.deps.userDataDir, run);
+      await this.emit('team.answered', `${ceoOf(run.team).name} answered directly. Nobody else had to wake up.`, run.id, ceo.spec.id);
+      return;
+    }
+    if (!assignments) {
+      assignments = fallbackAssignments(run.goal, run.team);
+      await this.emit('team.fallback', 'No usable plan from the CEO, so the task went to the best matching worker.', run.id, ceo.spec.id, undefined, { level: 'warn' });
+    }
+    const specs = stagesFromAssignments(assignments, run.team, run.goal, (agentId) => catalogEntry(agentId)?.roles);
+    run.stages.push(...specs.map(freshStage));
+    await persistRun(this.deps.userDataDir, run);
+    this.deps.onRunUpdate(run);
+    const awake = new Set(specs.map((spec) => spec.assigneeId));
+    const names = run.team.members.filter((member) => awake.has(member.id)).map((member) => member.name);
+    await this.emit('team.assigned', `${specs.length} task${specs.length === 1 ? '' : 's'} assigned to ${names.join(', ')}.`, run.id, ceo.spec.id, undefined,
+      { data: { awake: String(awake.size), asleep: String(run.team.members.length - 1 - awake.size) } });
+  }
+
+  /** A CEO that cannot answer must not stop the office: hand the task to a worker by simple rules. */
+  private async coverForCeo(run: RunSnapshot): Promise<void> {
+    const ceo = run.stages[0];
+    if (!run.team || run.stages.length !== 1 || ceo.spec.id !== CEO_STAGE_ID || ceo.status !== 'escalated') return;
+    // Safety findings always stop for a person. Only "could not answer" is covered.
+    const coverable = new Set(['result_schema', 'agent_exit', 'agent_status', 'team_plan', 'quota']);
+    if (ceo.gates.some((gate) => gate.result !== 'pass' && !coverable.has(gate.gate))) return;
+    ceo.status = 'skipped';
+    await persistRun(this.deps.userDataDir, run);
+    this.deps.onRunUpdate(run);
+  }
+
   /** Copy only user-declared output paths from the verified run worktree. */
   private async publishRequestedOutputs(run: RunSnapshot): Promise<{ published: string[]; issues: string[] }> {
     const artifacts = run.stages.flatMap((stage) => stage.artifacts);
@@ -264,7 +320,9 @@ export class OrchestratorEngine {
     let changedPaths = new Set(changed.map((file) => file.replace(/\\/g, '/').toLowerCase()));
     if (!worktree) {
       const execute = run.stages.find((stage) => stage.spec.role === 'execute');
-      const baseline = execute?.artifacts.find((artifact) => artifact.name === 'baseline')?.path;
+      // Prefer the state before the first try, so a file made in try one still counts after try two.
+      const baseline = (execute?.artifacts.find((artifact) => artifact.name === 'stage_baseline') ??
+        execute?.artifacts.find((artifact) => artifact.name === 'baseline'))?.path;
       if (!baseline) return { published: [], issues: ['No pre-execution project snapshot is available to verify requested outputs.'] };
       try {
         const before = JSON.parse(await readFile(baseline, 'utf8')) as WorkspaceFacts;
@@ -317,7 +375,7 @@ export class OrchestratorEngine {
   }
 
   private async driveStage(runId: string, index: number): Promise<RunSnapshot | null> {
-    let run = await loadRun(this.deps.userDataDir, runId);
+    let run = await this.load(runId);
     if (!run) return null;
     let stage = run.stages[index];
     const drivable = new Set(['queued', 'routed', 'running', 'gated', 'retrying']);
@@ -362,12 +420,22 @@ export class OrchestratorEngine {
       const baselinePath = join(workdirFor(this.runsRootDir(), run.id), `baseline-${stage.spec.id.replace(/[^a-zA-Z0-9_-]/g, '-')}-${attempt}.json`);
       await writeFile(baselinePath, JSON.stringify(before), 'utf8');
       stage.artifacts = [...stage.artifacts.filter((artifact) => artifact.name !== 'baseline'), { name: 'baseline', path: baselinePath }];
+      // Kept across retries: scope is judged on everything this stage changed, not on what was dirty before it.
+      if (!stage.artifacts.some((artifact) => artifact.name === 'stage_baseline')) {
+        stage.artifacts.push({ name: 'stage_baseline', path: baselinePath });
+      }
       await persistRun(this.deps.userDataDir, run);
       if (contract.strictOutput) await rm(contract.strictOutput.path, { force: true });
       await rm(packetPaths({ contract, cwd: contract.worktreePath || contract.projectPath, workdir: workdirFor(this.runsRootDir(), run.id) }).sentinel, { force: true });
       const startedAt = Date.now();
       const bundle = await this.executeContract(contract, run, stage, stageAdapter);
       const durationMs = Date.now() - startedAt;
+      if (bundle.tokens) {
+        stage.tokens = {
+          input: (stage.tokens?.input ?? 0) + bundle.tokens.input,
+          output: (stage.tokens?.output ?? 0) + bundle.tokens.output
+        };
+      }
       if (bundle.sessionId && /^[a-zA-Z0-9_-]{8,128}$/.test(bundle.sessionId)) {
         stage.artifacts = [...stage.artifacts.filter((artifact) => artifact.name !== 'agent_session_id'),
           { name: 'agent_session_id', path: bundle.sessionId }];
@@ -380,7 +448,7 @@ export class OrchestratorEngine {
 
       // A user decision may have landed while the attempt was in flight —
       // manual completion / skip wins over whatever the agent produced.
-      const persisted = await loadRun(this.deps.userDataDir, runId);
+      const persisted = await this.load(runId);
       if (persisted) {
         run = persisted;
         const persistedStage = run.stages[index];
@@ -402,7 +470,8 @@ export class OrchestratorEngine {
       }
 
       const quota = classifyQuota(bundle);
-      if (quota) {
+      // Only a team covers for a signed-out tool; a fixed pipeline reports it as a normal failure.
+      if (quota && (quota !== 'signed_out' || stage.spec.flexible)) {
         if (await this.handleQuota(run, stage, contract, bundle, before, quota)) continue;
         return run;
       }
@@ -451,7 +520,7 @@ export class OrchestratorEngine {
         return run;
       }
       gateAttempt += 1;
-      run = (await loadRun(this.deps.userDataDir, runId)) ?? run;
+      run = (await this.load(runId)) ?? run;
     }
     return run;
   }
@@ -460,7 +529,9 @@ export class OrchestratorEngine {
 
   private async handleQuota(run: RunSnapshot, stage: StageRuntime, contract: TaskContract, bundle: ArtifactBundle, before: WorkspaceFacts, signal: QuotaSignal): Promise<boolean> {
     const automaticExternal = stage.artifacts.some((artifact) => artifact.name === 'automatic_external_agent' && artifact.path === contract.agentId);
-    if (!exhaustedAgentIds(run).has(contract.agentId)) stage.artifacts.push({ name: 'quota_exhausted_agent', path: contract.agentId });
+    if (!exhaustedAgentIds(run).has(contract.agentId)) {
+      stage.artifacts.push({ name: signal === 'signed_out' ? 'signed_out_agent' : 'quota_exhausted_agent', path: contract.agentId });
+    }
     stage.status = 'gated';
     stage.summary = `Engine observed ${signal} from ${contract.agentId}; interrupted work is not verified completion.`;
     // Record exhaustion before inspecting/snapshotting. A crash must not make it eligible again.
@@ -472,8 +543,8 @@ export class OrchestratorEngine {
     await this.packetAttempt(run, stage, contract, bundle, gates, before);
     let nextAgent: string | undefined;
     let decision: string;
-    if (stage.spec.agentId) decision = 'Explicit agent pin retained; automatic failover requires a human reassignment.';
-    else if (!automaticExternal) decision = 'Only an automatically routed external agent can switch automatically; no implicit manual-slot fallback.';
+    if (stage.spec.agentId && !stage.spec.flexible) decision = 'Explicit agent pin retained; automatic failover requires a human reassignment.';
+    else if (!automaticExternal && !stage.spec.flexible) decision = 'Only an automatically routed external agent can switch automatically; no implicit manual-slot fallback.';
     else if (gates.some((gate) => gate.gate !== 'quota' && gate.result !== 'pass')) decision = 'Partial workspace safety/evidence verification failed; human recovery is required.';
     else if (failoverCount(run) >= MAX_AUTOMATIC_FAILOVERS) decision = `Run failover cap (${MAX_AUTOMATIC_FAILOVERS}) reached; human recovery is required.`;
     else {
@@ -508,53 +579,60 @@ export class OrchestratorEngine {
   private async routeStage(run: RunSnapshot, stage: StageRuntime, automaticFailover = false): Promise<string> {
     const exhausted = exhaustedAgentIds(run);
     // Legacy explicit offline fixtures remain compatible; exhausted pins never bypass exclusion.
-    if (stage.spec.agentId && !exhausted.has(stage.spec.agentId) && this.deps.adapterFor && !this.deps.budgetFor && !this.deps.agentsFor) return stage.spec.agentId;
+    if (stage.spec.agentId && !exhausted.has(stage.spec.agentId) && this.deps.adapterFor && !this.deps.agentsFor && !stage.spec.flexible) return stage.spec.agentId;
     const scores = await loadScores(this.deps.userDataDir);
     const executedBy = run.stages.find((candidate) => candidate.spec.role === 'execute')?.agentId ?? undefined;
-    let statuses = this.deps.agentsFor ? await this.deps.agentsFor() : cachedAgents();
-    if (!this.deps.agentsFor && statuses.length === 0) statuses = await detectAgents();
+    const statuses = await this.agents();
+    if (stage.spec.flexible && stage.spec.agentId) {
+      const usual = statuses.find((status) => status.id === stage.spec.agentId);
+      if (exhausted.has(stage.spec.agentId) || !readyForWork(usual, stage.spec.role)) {
+        await this.emit('stage.substitute', `${usual?.label ?? stage.spec.agentId} cannot take "${stage.spec.title}" right now, so another installed agent covers it.`,
+          run.id, stage.spec.id, stage.spec.agentId, { level: 'warn' });
+        stage.spec = { ...stage.spec, agentId: null, model: undefined };
+      }
+    }
+    // Team members are never swapped for a hand-written packet behind the user's back.
+    const externalOnly = automaticFailover || Boolean(stage.spec.flexible);
     const writerFamilies = new Set(run.stages.filter((candidate) => candidate.spec.role === 'execute')
       .flatMap((candidate) => candidate.artifacts).filter((artifact) => artifact.name === 'implementation_author_family').map((artifact) => artifact.path));
     const agents = statuses.filter((status) => !exhausted.has(status.id) &&
-      (!automaticFailover || (status.id !== 'manual' && status.family !== 'human' && status.tier !== 'C')) &&
-      (!['test', 'review'].includes(stage.spec.role) || !writerFamilies.has(status.family))).map((status) => ({
+      (!externalOnly || (status.id !== 'manual' && status.family !== 'human' && status.tier !== 'C')) &&
+      // On a team the user chose who reviews; elsewhere the author's vendor may not check itself.
+      (stage.spec.assigneeId || !['test', 'review'].includes(stage.spec.role) || !writerFamilies.has(status.family))).map((status) => ({
       status,
       currentLoad: this.activeLoads.get(status.id) ?? 0
     }));
-    // Agent usage and billing belong to each installed CLI/provider account.
-    // Tawny routes by availability and capability; legacy budget settings are
-    // deliberately ignored by the runtime.
-    let choice = pickAgent(stage.spec, stage.spec.role, agents, scores, { executedBy });
+    let choice: RouteChoice | undefined = pickAgent(stage.spec, stage.spec.role, agents, scores, { executedBy });
     // The router's legacy fallback is for an ordinary unpinned stage. A quota
     // failover must never silently switch an external run to human/manual work.
-    if (automaticFailover && choice?.agentId === 'manual') choice = undefined;
+    if (externalOnly && choice?.agentId === 'manual') choice = undefined;
     if (!choice || (stage.spec.agentId && choice.agentId !== stage.spec.agentId)) {
       if (stage.spec.agentId) {
         const pinned = statuses.find((status) => status.id === stage.spec.agentId);
         let reason: string;
         if (!pinned || !pinned.detected || pinned.health !== 'ready') {
-          reason = `${pinned?.label ?? stage.spec.agentId} is not currently detected and ready. Run Detect agents in Cockpit, then retry.`;
+          reason = `${pinned?.label ?? stage.spec.agentId} is not currently detected and ready. Check it is installed and signed in, then retry.`;
         } else if (exhausted.has(pinned.id)) {
           reason = `${pinned.label} was marked exhausted earlier in this run. Choose another eligible agent or start a new run.`;
         } else {
-          const eligibility = budgetEligibility(pinned, stage.spec.role);
-          if (!eligibility.eligible && eligibility.reason === 'role not supported') {
+          const check = eligibility(pinned, stage.spec.role);
+          if (!check.eligible && check.reason === 'role not supported') {
             reason = `${pinned.label} does not support the ${stage.spec.role} role. Choose a detected agent that supports this stage, or change the stage assignment.`;
-          } else if (!eligibility.eligible && eligibility.reason === 'authentication unavailable') {
-            reason = `${pinned.label} reports that sign-in is unavailable. Sign in through the CLI, run Detect agents again, then retry.`;
-          } else if (!eligibility.eligible) {
-            reason = `${pinned.label} is not ready for this stage: ${eligibility.reason}. Check its CLI configuration or choose another agent.`;
+          } else if (!check.eligible && check.reason === 'authentication unavailable') {
+            reason = `${pinned.label} reports that sign-in is unavailable. Sign in through the CLI, then retry.`;
+          } else if (!check.eligible) {
+            reason = `${pinned.label} is not ready for this stage: ${check.reason}. Check its CLI configuration or choose another agent.`;
           } else {
             reason = `${pinned.label} cannot be used for this stage because of run constraints. Choose another compatible agent.`;
           }
         }
         throw new PipelineError('input', 'dispatch', reason);
       }
-      const available = statuses.filter((status) => status.detected && status.health === 'ready');
-      const reasons = available.map((status) => `${status.label}: ${budgetEligibility(status, stage.spec.role).reason}`).slice(0, 4);
+      const available = statuses.filter((status) => status.detected && status.health === 'ready' && status.id !== 'manual');
+      const reasons = available.map((status) => `${status.label}: ${eligibility(status, stage.spec.role).reason}`).slice(0, 4);
       throw new PipelineError('input', 'dispatch', reasons.length
-        ? `No detected agent is ready for ${stage.spec.title}. ${reasons.join('; ')}. Check agent installation/configuration or choose the manual slot.`
-      : `No ready agent is detected for ${stage.spec.title}. Run Detect agents in Cockpit, install/configure a supported CLI, or use the manual slot.`);
+        ? `No detected agent is ready for ${stage.spec.title}. ${reasons.join('; ')}. Install or sign in to a supported CLI, then retry.`
+      : `No ready agent is detected for ${stage.spec.title}. Install and sign in to a supported CLI, then retry.`);
     }
     const agentId = choice.agentId;
     const selected = statuses.find((status) => status.id === agentId);
@@ -573,13 +651,17 @@ export class OrchestratorEngine {
     return agentId;
   }
 
+  private async agents(): Promise<AgentStatus[]> {
+    return this.deps.agentsFor ? this.deps.agentsFor() : detectAgents();
+  }
+
   private async prepareContract(run: RunSnapshot, stage: StageRuntime, attempt: number): Promise<TaskContract> {
     const workdir = workdirFor(this.runsRootDir(), run.id);
     await mkdir(workdir, { recursive: true });
     const isGit = hasGitDirectory(run.projectPath);
     const previousWorkspace = run.stages.flatMap((candidate) => candidate.artifacts).find((artifact) => artifact.name === 'worktree');
     if (!previousWorkspace && !isGit && ['execute', 'test'].includes(stage.spec.role)) {
-      throw new Error('Execute and test stages need a Git project so Tawny can verify direct workspace changes safely.');
+      throw new PipelineError('input', 'dispatch', 'Execute and test stages need a Git project so Tawny can verify direct workspace changes safely.');
     }
     let worktreePath = previousWorkspace?.path ?? '';
     let baseBranch = isGit ? git(run.projectPath, ['rev-parse', '--verify', 'HEAD']).trim() : 'HEAD';
@@ -618,7 +700,7 @@ export class OrchestratorEngine {
       worktreePath,
       baseBranch,
       priorDiffs: changed === 'not-git' ? [] : changed,
-      memoryEntries: await readMemory(run.projectPath, 12, this.deps.userDataDir)
+      memoryEntries: await readMemory(run.projectPath, run.team ? 5 : 12, this.deps.userDataDir)
     });
     for (const candidate of run.stages.slice(0, run.stages.indexOf(stage))) {
       const packetPath = candidate.artifacts.find((artifact) => artifact.name === 'verified_packet')?.path;
@@ -641,13 +723,14 @@ export class OrchestratorEngine {
     }
     contract.attempts.maxAttempts = Math.max(contract.attempts.maxAttempts, attempt);
     const handoffs: string[] = [];
-    for (const candidate of run.stages.slice(0, run.stages.indexOf(stage))) {
+    for (const candidate of handoffSources(run, stage)) {
       const packetPath = candidate.artifacts.find((artifact) => artifact.name === 'verified_packet')?.path;
       const hash = candidate.artifacts.find((artifact) => artifact.name === 'packet_sha256')?.path;
       if (!packetPath || !hash) continue;
       const packet = await readVerifiedPacket(packetPath, hash);
       if (packet && packet.run === run.id && packet.stage === candidate.spec.id) {
-        handoffs.push(JSON.stringify(packet));
+        // Team mates get the short version: full packets repeat the goal and transcript and cost tokens.
+        handoffs.push(run.team ? shortHandoff(candidate, packet) : JSON.stringify(packet));
       }
     }
     contract.verifiedHandoffs = handoffs;
@@ -668,13 +751,13 @@ export class OrchestratorEngine {
       return emptyBundle(`No adapter registered for agent ${contract.agentId}.`);
     }
     if (!stage.spec.agentId && stage.artifacts.some((artifact) => artifact.name === 'continuation')) {
-      const statuses = this.deps.agentsFor ? await this.deps.agentsFor() : cachedAgents();
+      const statuses = await this.agents();
       const candidate = statuses.find((status) => status.id === contract.agentId);
       const writerFamilies = run.stages.filter((item) => item.spec.role === 'execute').flatMap((item) => item.artifacts)
         .filter((artifact) => artifact.name === 'implementation_author_family').map((artifact) => artifact.path);
       if (!candidate || candidate.id === 'manual' || candidate.family === 'human' || candidate.tier === 'C' || adapter.tier === 'C' ||
-          exhaustedAgentIds(run).has(contract.agentId) || !budgetEligibility(candidate, stage.spec.role).eligible ||
-          (['test', 'review'].includes(stage.spec.role) && writerFamilies.includes(candidate.family))) {
+          exhaustedAgentIds(run).has(contract.agentId) || !eligibility(candidate, stage.spec.role).eligible ||
+          (!stage.spec.assigneeId && ['test', 'review'].includes(stage.spec.role) && writerFamilies.includes(candidate.family))) {
         throw new PipelineError('input', 'dispatch', 'The selected continuation agent is no longer available or compatible; no replacement was dispatched.');
       }
     }
@@ -721,7 +804,7 @@ export class OrchestratorEngine {
         aborterFor(contract).abort();
       }
       if (handle.extras.packet) {
-        const fresh = await loadRun(this.deps.userDataDir, run.id);
+        const fresh = await this.load(run.id);
         const packetStage = fresh?.stages.find((candidate) => candidate.spec.id === stage.spec.id);
         if (packetStage) {
           packetStage.artifacts = [...packetStage.artifacts.filter((artifact) => artifact.name !== 'task_packet'), { name: 'task_packet', path: handle.extras.packet }];
@@ -758,6 +841,9 @@ export class OrchestratorEngine {
       bundle.result = parsed.success ? parsed.data : null;
       gates.push(gateResult('agent_exit', bundle.exitCode === 0 && !bundle.timedOut ? 'pass' : 'error',
         bundle.exitCode === 0 && !bundle.timedOut ? '' : describeFailure(bundle)));
+      if (stage.spec.id === CEO_STAGE_ID && bundle.result && readAssignments(bundle.result.assignments) === undefined) {
+        gates.push(gateResult('team_plan', 'fail', 'The plan has no usable "assignments" list. Return an array, or an empty array when the summary already answers the request.'));
+      }
       if (bundle.result?.status === 'failed') gates.push(gateResult('agent_status', 'fail', 'Agent explicitly reported failure.'));
     }
     if (!before) gates.push(gateResult('evidence', 'error', 'No pre-attempt workspace evidence is available.')); 
@@ -780,7 +866,8 @@ export class OrchestratorEngine {
       const cumulative = changedFilesSince(workspace, contract.baseBranch);
       if (cumulative === 'not-git') throw new Error('Git verification unavailable for isolated stage.');
       const after = workspaceFacts(workspace);
-      const changed = stage.spec.role === 'test' && before ? factChanges(before, after) : cumulative;
+      const origin = await stageBaseline(stage) ?? before;
+      const changed = origin ? factChanges(origin, after) : cumulative;
       const forbidden = stage.spec.forbiddenFiles.includes('.env*')
         ? stage.spec.forbiddenFiles
         : [...stage.spec.forbiddenFiles, '.env*'];
@@ -788,7 +875,7 @@ export class OrchestratorEngine {
       // Inspect actual diff and untracked contents, not just the agent transcript.
       let content = git(workspace, ['diff', '--no-ext-diff', '--no-textconv', contract.baseBranch, '--']) +
         git(workspace, ['diff', '--cached', '--no-ext-diff', '--no-textconv', contract.baseBranch, '--']);
-      for (const file of cumulative) {
+      for (const file of changed) {
         const path = join(workspace, file);
         if (existsSync(path)) {
           try { content += `\n${await readFile(path, 'utf8')}`; }
@@ -796,11 +883,11 @@ export class OrchestratorEngine {
         }
         if (content.length > 4_000_000) { gates.push(gateResult('secret_scan', 'error', 'Changed content exceeds inspection limit.')); break; }
       }
-      gates.push(scanSecrets(content, cumulative));
+      gates.push(scanSecrets(content, changed));
     }
 
 
-    if (['research', 'plan', 'review', 'deliver'].includes(stage.spec.role)) {
+    if (isReadOnlyRole(stage.spec.role)) {
       if (!before) gates.push(gateResult('read_only', 'error', 'No pre-attempt workspace evidence is available.'));
       else {
         try { gates.push(readOnlyGate(before, workspaceFacts(contract.worktreePath || contract.projectPath))); }
@@ -813,8 +900,11 @@ export class OrchestratorEngine {
   private async packetAttempt(run: RunSnapshot, stage: StageRuntime, contract: TaskContract, bundle: ArtifactBundle, gates: GateResult[], before?: WorkspaceFacts): Promise<void> {
     let after: WorkspaceFacts | undefined;
     const errors: string[] = [];
-    try { after = workspaceFacts(contract.worktreePath || contract.projectPath); }
-    catch (error) { errors.push(String(error)); gates.push(gateResult('evidence', 'error', String(error))); }
+    try {
+      after = workspaceFacts(contract.worktreePath || contract.projectPath);
+      const origin = await stageBaseline(stage) ?? before;
+      if (origin && !isReadOnlyRole(stage.spec.role)) stage.filesChanged = factChanges(origin, after).slice(0, 200);
+    } catch (error) { errors.push(String(error)); gates.push(gateResult('evidence', 'error', String(error))); }
     const written = await writeVerifiedPacket({ directory: runDir(this.deps.userDataDir, run.id), contract, bundle, gates, before, after, errors });
     stage.artifacts = [...stage.artifacts.filter((artifact) => !['verified_packet', 'verified_packet_md', 'packet_sha256'].includes(artifact.name)),
       { name: 'verified_packet', path: written.json }, { name: 'verified_packet_md', path: written.markdown }, { name: 'packet_sha256', path: written.sha256 },
@@ -844,7 +934,7 @@ export class OrchestratorEngine {
   // ------------------------------------------------------------------ control
 
   async cancelRun(runId: string): Promise<void> {
-    const beforeCancel = await loadRun(this.deps.userDataDir, runId);
+    const beforeCancel = await this.load(runId);
     if (!beforeCancel || ['done', 'cancelled', 'failed'].includes(beforeCancel.status)) return;
     const driverDrain = this.driverDrains.get(runId);
     this.cancelled.add(runId);
@@ -884,7 +974,7 @@ export class OrchestratorEngine {
       drainTimedOut ||= !drained;
       if (timer) clearTimeout(timer);
     }
-    const run = await loadRun(this.deps.userDataDir, runId);
+    const run = await this.load(runId);
     if (run) {
       const active = run.stages.find((stage) => stage.status === 'running' || stage.status === 'retrying' || stage.status === 'gated' || stage.status === 'routed');
       if (active) {
@@ -919,7 +1009,7 @@ export class OrchestratorEngine {
     manualSummary?: string;
     skipStage?: boolean;
   }): Promise<RunSnapshot | null> {
-    let run = await loadRun(this.deps.userDataDir, input.runId);
+    let run = await this.load(input.runId);
     if (!run) return null;
     const stage = run.stages.find((candidate) => candidate.spec.id === input.stageId);
     if (!stage) return run;
@@ -989,7 +1079,12 @@ export class OrchestratorEngine {
       if (this.driving.has(run.id)) throw new Error('Wait for the current attempt to stop before reassignment.');
       if (run.status === 'cancelled' || stage.status === 'passed' || stage.status === 'skipped') return run;
       await this.archivePriorStageAttempt(run, stage, `Reassigned to ${input.reassignAgentId}.`);
-      stage.spec = { ...stage.spec, agentId: input.reassignAgentId, retries: Math.min(5, stage.spec.retries + 1) };
+      // The person may have signed in since, so a tool they ask for gets another chance.
+      for (const each of run.stages) {
+        each.artifacts = each.artifacts.filter((artifact) => artifact.name !== 'signed_out_agent' || artifact.path !== input.reassignAgentId);
+      }
+      const sameAgent = input.reassignAgentId === stage.agentId || input.reassignAgentId === stage.spec.agentId;
+      stage.spec = { ...stage.spec, agentId: input.reassignAgentId, retries: Math.min(5, stage.spec.retries + 1), ...(sameAgent ? {} : { model: undefined }) };
       stage.agentId = input.reassignAgentId;
       stage.status = 'queued';
       stage.attempt = 1;
@@ -1032,7 +1127,7 @@ export class OrchestratorEngine {
 
   /** Human decision after escalation: reassign, complete manually, or skip. */
   private async afterEscalationDecision(runId: string): Promise<void> {
-    const fresh = await loadRun(this.deps.userDataDir, runId);
+    const fresh = await this.load(runId);
     if (fresh) this.deps.onRunUpdate(fresh);
     // If the original driver exited after hitting the retry ladder, restart it
     // so the remaining stages actually execute. When still driving, the
@@ -1129,4 +1224,32 @@ function isWithinDirectory(root: string, candidate: string): boolean {
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
-export const STAGE_TIMEOUT_HINT = ROLE_TIMEOUT_MINUTES;
+function freshStage(spec: StageSpec): StageRuntime {
+  return { spec, status: 'queued', agentId: spec.agentId ?? null, attempt: 1, summary: '', failureReason: '', gates: [], artifacts: [] };
+}
+
+function isReadOnlyRole(role: StageSpec['role']): boolean {
+  return ['research', 'plan', 'review', 'deliver'].includes(role);
+}
+
+async function stageBaseline(stage: StageRuntime): Promise<WorkspaceFacts | undefined> {
+  const path = stage.artifacts.find((artifact) => artifact.name === 'stage_baseline')?.path;
+  return path ? await safeJson(path) as WorkspaceFacts | undefined : undefined;
+}
+
+/** A team mate reads only the work it was told to wait for. Classic pipelines read every earlier stage. */
+function handoffSources(run: RunSnapshot, stage: StageRuntime): StageRuntime[] {
+  if (stage.spec.dependsOn) return run.stages.filter((candidate) => stage.spec.dependsOn!.includes(candidate.spec.id));
+  return run.stages.slice(0, run.stages.indexOf(stage));
+}
+
+function shortHandoff(stage: StageRuntime, packet: VerifiedPacket): string {
+  const truth = packet.ground_truth;
+  return [
+    `${stage.spec.title}`,
+    `Report (not verified): ${(packet.agent_report?.summary ?? 'none').slice(0, 1500)}`,
+    `Files changed (verified): ${truth.stage_files_changed.slice(0, 40).join(', ') || 'none'}`,
+    ...(packet.agent_report?.unresolved.length ? [`Still open: ${packet.agent_report.unresolved.slice(0, 5).join('; ').slice(0, 600)}`] : []),
+    ...(truth.contradictions.length ? [`Check this: ${truth.contradictions.join('; ').slice(0, 400)}`] : [])
+  ].join('\n');
+}

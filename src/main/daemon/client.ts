@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { budgetConfigSchema, type BudgetConfig, type OrchEvent, type PipelineLog, type RunSnapshot } from '../../shared/contracts';
+import type { OrchEvent, PipelineLog, RunSnapshot } from '../../shared/contracts';
 import {
   DaemonRpcError, PROTOCOL_VERSION, decode, encode, errorMessage, isNotification,
   notificationSchema, notificationSchemas, responseSchema, resultSchemas,
@@ -13,13 +13,12 @@ export interface DaemonClientOptions {
   requestTimeoutMs?: number;
   startupTimeoutMs?: number;
   shutdownTimeoutMs?: number;
-  budget?: BudgetConfig;
-  /** Read the current non-secret budget for recovery, dispatch-capable RPCs, and updateBudget(). */
-  budgetFor?: () => BudgetConfig | undefined | Promise<BudgetConfig | undefined>;
   onRunUpdate?: (run: RunSnapshot) => void;
   onEvent?: (event: OrchEvent) => void;
   onLog?: (entry: PipelineLog) => void;
   onError?: (error: Error) => void;
+  /** The configured engine process went away without being asked to. */
+  onDisconnect?: (error: Error) => void;
   /** Test seam; production uses utilityProcess.fork, never a network socket. */
   transportFactory?: () => Transport | Promise<Transport>;
 }
@@ -59,10 +58,14 @@ export function createDaemonClient(options: DaemonClientOptions = {}) {
   function disconnect(error: Error): void {
     if (disconnected) return;
     disconnected = true;
+    const wasConfigured = configured;
     configured = false;
     readyReject?.(error);
     failPending(error);
-    if (!stopping) report(error);
+    if (!stopping) {
+      report(error);
+      if (wasConfigured) options.onDisconnect?.(error);
+    }
   }
   function receive(wire: unknown): void {
     if (disconnected) return;
@@ -112,10 +115,6 @@ export function createDaemonClient(options: DaemonClientOptions = {}) {
       catch (error) { disconnect(new Error(`Daemon send failed: ${errorMessage(error)}`)); }
     });
   }
-  async function currentBudget(): Promise<BudgetConfig> {
-    // Removing a policy must reset to free-only, not retain a previously configured paid policy.
-    return (options.budgetFor ? await options.budgetFor() : options.budget) ?? budgetConfigSchema.parse({});
-  }
 
   function start(): Promise<void> {
     if (stopping) return Promise.reject(new Error('Daemon is stopping'));
@@ -142,7 +141,7 @@ export function createDaemonClient(options: DaemonClientOptions = {}) {
         detach = [transport.onMessage(receive), transport.onClose(disconnect)];
         await ready;
         if (!userDataDir) throw new Error('userDataDir is required with a custom transport');
-        await request('configure', { userDataDir, protocolVersion: PROTOCOL_VERSION, budget: await currentBudget() });
+        await request('configure', { userDataDir, protocolVersion: PROTOCOL_VERSION });
         if (disconnected) throw new Error('Daemon disconnected during startup');
         configured = true;
       } catch (error) {
@@ -178,17 +177,16 @@ export function createDaemonClient(options: DaemonClientOptions = {}) {
 
   return {
     start, stop,
-    updateBudget: async (): Promise<void> => { await call('updateBudget', { budget: await currentBudget() }); },
     runsRootDir: () => {
       if (!options.userDataDir) throw new Error('Pass userDataDir to use synchronous runsRootDir()');
       return join(options.userDataDir, 'orchestrator', 'runs');
     },
-    createRun: async (input: Params<'createRun'>['input']): Promise<RunSnapshot> => call('createRun', { input, budget: await currentBudget() }),
+    createRun: async (input: Params<'createRun'>['input']): Promise<RunSnapshot> => call('createRun', { input }),
     listRuns: (): Promise<RunSnapshot[]> => call('listRuns', {}),
     loadRunById: (runId: string): Promise<RunSnapshot | null> => call('loadRunById', { runId }),
-    startRun: async (runId: string): Promise<void> => { await call('startRun', { runId, budget: await currentBudget() }); },
+    startRun: async (runId: string): Promise<void> => { await call('startRun', { runId }); },
     cancelRun: async (runId: string): Promise<void> => { await call('cancelRun', { runId }); },
-    escalateStage: async (input: Params<'escalateStage'>['input']): Promise<RunSnapshot | null> => call('escalateStage', { input, budget: await currentBudget() }),
+    escalateStage: async (input: Params<'escalateStage'>['input']): Promise<RunSnapshot | null> => call('escalateStage', { input }),
     onRunUpdate: (listener: (run: RunSnapshot) => void) => subscribe('run.update', listener),
     onEvent: (listener: (event: OrchEvent) => void) => subscribe('orch.event', listener),
     onLog: (listener: (entry: PipelineLog) => void) => subscribe('log.entry', listener),

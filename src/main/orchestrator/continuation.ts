@@ -7,7 +7,7 @@ import { redactSecrets, safeData } from './packets';
 import { git } from './worktree';
 
 export const MAX_AUTOMATIC_FAILOVERS = 2;
-export type QuotaSignal = 'http_429' | 'rate_limit' | 'quota_exhausted';
+export type QuotaSignal = 'http_429' | 'rate_limit' | 'quota_exhausted' | 'signed_out';
 
 /** A failed process plus a diagnostic code, never an agent summary or a prose mention. */
 export function classifyQuota(bundle: ArtifactBundle): QuotaSignal | undefined {
@@ -32,6 +32,7 @@ export function classifyQuota(bundle: ArtifactBundle): QuotaSignal | undefined {
           if (signal) return signal;
         }
       } catch { /* Non-JSON CLI diagnostics use narrowly anchored forms below. */ }
+      if (/^(?:error\s*:\s*)?(?:signed out|not logged in|(?:HTTP )?401 unauthorized)\b/i.test(line)) return 'signed_out';
       if (/^(?:error|api\s*error|http\s*error|response\s*status|status(?:_code)?)\s*[:=]\s*(?:HTTP\s+)?429\b/i.test(line) ||
           /^(?:(?:error|apierror|httperror)\s*:\s*)?(?:HTTP(?:\/\d(?:\.\d)?)?\s+429(?:\b|$)|429\s+Too Many Requests\b)/i.test(line) ||
           /^429$/.test(line)) return 'http_429';
@@ -46,7 +47,7 @@ export function classifyQuota(bundle: ArtifactBundle): QuotaSignal | undefined {
 
 export function exhaustedAgentIds(run: RunSnapshot): Set<string> {
   return new Set(run.stages.flatMap((stage) => stage.artifacts)
-    .filter((artifact) => artifact.name === 'quota_exhausted_agent').map((artifact) => artifact.path));
+    .filter((artifact) => artifact.name === 'quota_exhausted_agent' || artifact.name === 'signed_out_agent').map((artifact) => artifact.path));
 }
 
 export function failoverCount(run: RunSnapshot): number {

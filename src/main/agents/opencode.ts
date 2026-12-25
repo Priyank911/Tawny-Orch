@@ -1,6 +1,6 @@
-﻿import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
+import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
 import type { ArtifactBundle } from '../../shared/contracts';
-import { abort, isReadOnlyContract, runHeadless, type HeadlessPlan } from './headless';
+import { abort, isReadOnlyContract, modelArgs, runHeadless, type HeadlessPlan } from './headless';
 import { parseOpenCodeJson, parseSessionId } from './childRunner';
 
 const plan: HeadlessPlan = {
@@ -8,7 +8,7 @@ const plan: HeadlessPlan = {
   // opencode.ai/docs/{cli,agents,permissions}: Plan alone does not deny shell
   // execution. Apply the same deny-by-default policy at global and agent scope.
   args: (contract) => ['run', '--agent', isReadOnlyContract(contract) ? 'plan' : 'build',
-    '--format', 'json', 'CONTRACT_PROMPT', '--file', 'CONTRACT_FILE'],
+    ...modelArgs(contract, '-m'), '--format', 'json', 'CONTRACT_PROMPT', '--file', 'CONTRACT_FILE'],
   env: (contract) => {
     // Explicit denials also override common per-tool allows inherited from
     // user/project config; a wildcard alone can lose to those specific rules.
@@ -40,5 +40,3 @@ export const opencodeAdapter: AgentAdapter = {
     abort(handle.ctx.contract);
   }
 };
-
-

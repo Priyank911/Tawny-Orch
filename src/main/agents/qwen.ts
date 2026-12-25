@@ -1,6 +1,6 @@
 import type { AgentAdapter, AdapterContext, AdapterHandle } from './base';
 import type { ArtifactBundle } from '../../shared/contracts';
-import { abort, isReadOnlyContract, runHeadless, type HeadlessPlan } from './headless';
+import { abort, isReadOnlyContract, modelArgs, runHeadless, type HeadlessPlan } from './headless';
 import { parseQwenJson, parseSessionId } from './childRunner';
 
 const plan: HeadlessPlan = {
@@ -8,7 +8,7 @@ const plan: HeadlessPlan = {
   // Qwen's documented headless interface accepts the prompt on stdin and
   // exposes explicit approval modes. Keep inspection roles read-only.
   args: (contract) => ['--approval-mode', isReadOnlyContract(contract) ? 'plan' : 'auto',
-    '--output-format', 'json', '-p', 'Follow the task contract supplied on stdin. Do not escalate permissions.'],
+    ...modelArgs(contract, '-m'), '--output-format', 'json', '-p', 'Follow the task contract supplied on stdin. Do not escalate permissions.'],
   parse: parseQwenJson,
   sessionId: parseSessionId
 };

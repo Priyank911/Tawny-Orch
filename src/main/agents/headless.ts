@@ -1,6 +1,6 @@
 import { appendFile, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { runChild } from './childRunner';
+import { parseTokenUsage, refusalFrom, runChild } from './childRunner';
 import { contractJson, contractMarkdown } from '../orchestrator/prompts';
 import { logPipeline } from '../logger';
 import type { AgentResult, ArtifactBundle, TaskContract } from '../../shared/contracts';
@@ -151,6 +151,14 @@ export function buildBundle(outcome: HeadlessOutcome): ArtifactBundle {
   };
 }
 
+export type ModelFlags = Partial<Record<'high' | 'normal' | 'light', string[]>>;
+
+/** An exact model name wins. Otherwise the brain level picks flags, and no level means the CLI's own default. */
+export function modelArgs(contract: TaskContract, flag: string, levels: ModelFlags = {}): string[] {
+  if (contract.model) return [flag, contract.model];
+  return contract.brain ? levels[contract.brain] ?? [] : [];
+}
+
 // Per-contract abort registry so engine-level cancels translate to child kills.
 const aborters = new Map<string, AbortController>();
 
@@ -262,6 +270,9 @@ export async function runHeadless(contract: TaskContract, context: AdapterContex
     const strict = await readStrictResult(contract.strictOutput?.path) ?? responseResult;
     const bundle = buildBundle({ ...outcome, parsed, strict, requireStrict: Boolean(contract.strictOutput) });
     bundle.sessionId = plan.sessionId?.(outcome.stdout);
+    bundle.tokens = parseTokenUsage(outcome.stdout);
+    const refusal = outcome.exitCode !== 0 ? refusalFrom(outcome.stdout) : undefined;
+    if (refusal) bundle.stderrTail.push(refusal);
     return bundle;
   } finally {
     releaseAborter(contract);

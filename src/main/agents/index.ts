@@ -6,7 +6,6 @@ import { cursorAgentAdapter } from './cursorAgent';
 import { opencodeAdapter } from './opencode';
 import { antigravityAdapter } from './antigravity';
 import { qwenAdapter } from './qwen';
-import { makePacketCliAdapter } from './packetCli';
 import { makePacketAdapter } from './packet';
 import { catalogEntry } from '../detect/registry';
 
@@ -30,8 +29,4 @@ export function getAdapter(agentId: string): AgentAdapter | undefined {
   // pipeline stage is never blocked by a missing adapter.
   if (catalogEntry(agentId)) return adapters.get('manual');
   return undefined;
-}
-
-export function adapterIds(): string[] {
-  return [...adapters.keys()];
 }
